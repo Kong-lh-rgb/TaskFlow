@@ -171,3 +171,38 @@ docker compose build --no-cache api     # 重新构建
 Compose 项目名为 `taskflow-stack`，生成的容器与卷不会复用本机已有的
 `taskflow-mysql` / `taskflow-rabbitmq` 容器及其 `taskflow-mysql-data` /
 `taskflow-rabbitmq-data` 卷。两套环境的数据互不影响。
+
+## 监控（Prometheus + Grafana）
+
+每个 api / worker / scheduler 进程都在容器内监听 `:9090/metrics`。
+Compose 不向宿主机发布 worker/scheduler 的 metrics 端口。
+
+| 服务 | 地址 |
+|---|---|
+| Prometheus | http://127.0.0.1:9091 |
+| Grafana | http://127.0.0.1:3001（宿主机 3000 已被占用） |
+| Grafana 默认数据源 | 自动 Provisioning 到 `http://prometheus:9090` |
+| Dashboard | `TaskFlow Overview`（uid: `taskflow-overview`） |
+
+采集：
+
+- `taskflow-api`、`taskflow-scheduler`：静态 target。
+- `taskflow-worker`：`dns_sd_configs` 解析 Compose 服务名 `worker` 的全部
+  A 记录，因此 `--scale worker=3` 会得到 3 个独立 target。
+- Prometheus / Grafana 使用独立命名卷 `taskflow-stack_prometheus-data`、
+  `taskflow-stack_grafana-data`，重启容器不丢历史数据。
+
+本地多进程运行时，每个进程的 metrics 端口需要隔离：
+
+```bash
+TASKFLOW_METRICS_ADDR=127.0.0.1:9191 go run ./cmd/taskflow -role=worker
+```
+
+指标含义：
+
+- `taskflow_task_duration_seconds` 只统计 Executor 实际执行时间，不包含
+  排队/认领等待与数据库提交。
+- `taskflow_worker_active_tasks` 是**单进程**正在执行的任务数；
+  `sum()` 之后仍不等于 MySQL 中全局 `running` 任务数。
+- Counter 是进程内指标，进程重启会重置；查询请使用 `rate` / `increase`。
+- RabbitMQ 队列积压需要 exporter，属于下一阶段，Dashboard 中未伪造该指标。
