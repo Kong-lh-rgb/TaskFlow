@@ -154,29 +154,33 @@ func (s *Store) MarkCompleted(
 	)
 	defer cancel()
 
-	result, err := s.db.ExecContext(queryCtx, `
-		UPDATE tasks
-		SET status = 'completed',
-		    result = ?,
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    next_run_at = NULL
-		WHERE id = ?
-		  AND status = 'running'
-		  AND attempt = ?
-		  AND lease_expires_at > NOW(6)
-	`, value, taskID, attempt)
+	return s.execWithRetry(
+		queryCtx, "mark_completed",
+		func(ctx context.Context) (bool, error) {
+			result, err := s.db.ExecContext(ctx, `
+				UPDATE tasks
+				SET status = 'completed',
+				    result = ?,
+				    lease_owner = NULL,
+				    lease_expires_at = NULL,
+				    next_run_at = NULL
+				WHERE id = ?
+				  AND status = 'running'
+				  AND attempt = ?
+				  AND lease_expires_at > NOW(6)
+			`, value, taskID, attempt)
+			if err != nil {
+				return false, err
+			}
 
-	if err != nil {
-		return false, err
-	}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return false, err
+			}
 
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-
-	return affected > 0, nil
+			return affected > 0, nil
+		},
+	)
 }
 
 // MarkFailedPermanently 标记永久失败。
@@ -192,28 +196,32 @@ func (s *Store) MarkFailedPermanently(
 	)
 	defer cancel()
 
-	result, err := s.db.ExecContext(queryCtx, `
-		UPDATE tasks
-		SET status = 'failed',
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    next_run_at = NULL
-		WHERE id = ?
-		  AND status = 'running'
-		  AND attempt = ?
-		  AND lease_expires_at > NOW(6)
-	`, taskID, attempt)
+	return s.execWithRetry(
+		queryCtx, "mark_failed_permanently",
+		func(ctx context.Context) (bool, error) {
+			result, err := s.db.ExecContext(ctx, `
+				UPDATE tasks
+				SET status = 'failed',
+				    lease_owner = NULL,
+				    lease_expires_at = NULL,
+				    next_run_at = NULL
+				WHERE id = ?
+				  AND status = 'running'
+				  AND attempt = ?
+				  AND lease_expires_at > NOW(6)
+			`, taskID, attempt)
+			if err != nil {
+				return false, err
+			}
 
-	if err != nil {
-		return false, err
-	}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return false, err
+			}
 
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-
-	return affected > 0, nil
+			return affected > 0, nil
+		},
+	)
 }
 
 // ScheduleRetry 安排下一次执行。
@@ -230,29 +238,33 @@ func (s *Store) ScheduleRetry(
 	)
 	defer cancel()
 
-	result, err := s.db.ExecContext(queryCtx, `
-		UPDATE tasks
-		SET status = 'pending',
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    next_run_at =
-		        DATE_ADD(NOW(6), INTERVAL ? SECOND)
-		WHERE id = ?
-		  AND status = 'running'
-		  AND attempt = ?
-		  AND lease_expires_at > NOW(6)
-	`, delaySeconds, taskID, attempt)
+	return s.execWithRetry(
+		queryCtx, "schedule_retry",
+		func(ctx context.Context) (bool, error) {
+			result, err := s.db.ExecContext(ctx, `
+				UPDATE tasks
+				SET status = 'pending',
+				    lease_owner = NULL,
+				    lease_expires_at = NULL,
+				    next_run_at =
+				        DATE_ADD(NOW(6), INTERVAL ? SECOND)
+				WHERE id = ?
+				  AND status = 'running'
+				  AND attempt = ?
+				  AND lease_expires_at > NOW(6)
+			`, delaySeconds, taskID, attempt)
+			if err != nil {
+				return false, err
+			}
 
-	if err != nil {
-		return false, err
-	}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return false, err
+			}
 
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-
-	return affected > 0, nil
+			return affected > 0, nil
+		},
+	)
 }
 
 // CreateTask 在同一事务内创建任务和 Outbox 事件。
