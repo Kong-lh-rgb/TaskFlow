@@ -1,0 +1,31 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # api / scheduler 单实例，可用静态目标
+  - job_name: taskflow-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:9090"]
+        labels:
+          service: api
+
+  - job_name: taskflow-scheduler
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["scheduler:9090"]
+        labels:
+          service: scheduler
+
+  # worker 可 --scale worker=3：
+  # 静态 worker:9090 只会命中其中一个副本。
+  # Docker Compose 的 DNS 会为服务名返回全部容器 A 记录，
+  # 通过 dns_sd_configs 为每个副本生成独立 target。
+  - job_name: taskflow-worker
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9090
+        refresh_interval: 10s

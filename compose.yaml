@@ -15,6 +15,8 @@ x-app: &app
 
 x-app-env: &app-env
   TASKFLOW_DSN: "${MYSQL_USER:-taskflow}:${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}@tcp(mysql:3306)/${MYSQL_DATABASE:-taskflow}?charset=utf8mb4&parseTime=true&loc=Local"
+  # 每个容器有独立网络命名空间，统一监听 :9090 不冲突。
+  TASKFLOW_METRICS_ADDR: ":9090"
 
 services:
   mysql:
@@ -95,6 +97,41 @@ services:
       mysql:
         condition: service_healthy
 
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    # 仅本地访问，方便验证/调试；不与宿主默认 :9090 冲突
+    ports:
+      - "127.0.0.1:9091:9090"
+    networks:
+      - taskflow
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    # 宿主机 3000 已被占用，使用 3001
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - taskflow
+
 networks:
   taskflow:
     driver: bridge
@@ -102,3 +139,5 @@ networks:
 volumes:
   mysql-data:
   rabbitmq-data:
+  prometheus-data:
+  grafana-data:
