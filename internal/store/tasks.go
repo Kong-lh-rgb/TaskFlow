@@ -1,0 +1,393 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"taskflow/internal/task"
+)
+
+// ClaimTask 在事务中认领任务。
+// taskID > 0 时只认领指定任务，否则轮询下一个可执行任务。
+// 返回 (nil, nil) 表示当前没有可认领的任务。
+func (s *Store) ClaimTask(
+	ctx context.Context,
+	taskID int64,
+) (*task.Task, error) {
+
+	claimCtx, cancel := context.WithTimeout(
+		ctx, 3*time.Second,
+	)
+	defer cancel()
+
+	tx, err := s.db.BeginTx(claimCtx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	query := `
+		SELECT id, name, description, attempt, max_attempts
+		FROM tasks
+		WHERE status = 'pending'
+		  AND attempt < max_attempts
+		  AND (
+		      next_run_at IS NULL
+		      OR next_run_at <= NOW(6)
+		  )`
+
+	args := make([]any, 0, 1)
+
+	if taskID > 0 {
+		query += `
+		  AND id = ?
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED`
+		args = append(args, taskID)
+	} else {
+		query += `
+		ORDER BY id
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED`
+	}
+
+	t := &task.Task{}
+	var oldAttempt int
+
+	err = tx.QueryRowContext(
+		claimCtx, query, args...,
+	).Scan(
+		&t.ID,
+		&t.Name,
+		&t.Description,
+		&oldAttempt,
+		&t.MaxAttempts,
+	)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// 设置执行版本和租约
+	t.Attempt = oldAttempt + 1
+	t.Status = "running"
+
+	_, err = tx.ExecContext(claimCtx, `
+		UPDATE tasks
+		SET status = 'running',
+		    attempt = ?,
+		    next_run_at = NULL,
+		    lease_expires_at =
+		        DATE_ADD(NOW(6), INTERVAL ? SECOND)
+		WHERE id = ?
+		  AND status = 'pending'
+	`, t.Attempt, task.LeaseSeconds, t.ID)
+
+	if err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	return t, nil
+}
+
+// RenewLease 延续任务租约。返回 false 表示租约已丢失。
+func (s *Store) RenewLease(
+	ctx context.Context,
+	taskID int64,
+	attempt int,
+) (bool, error) {
+
+	queryCtx, cancel := context.WithTimeout(
+		ctx, 3*time.Second,
+	)
+	defer cancel()
+
+	result, err := s.db.ExecContext(queryCtx, `
+		UPDATE tasks
+		SET lease_expires_at =
+		    DATE_ADD(NOW(6), INTERVAL ? SECOND)
+		WHERE id = ?
+		  AND status = 'running'
+		  AND attempt = ?
+		  AND lease_expires_at > NOW(6)
+	`, task.LeaseSeconds, taskID, attempt)
+
+	if err != nil {
+		return false, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+
+	return affected > 0, nil
+}
+
+// MarkCompleted 持久化执行结果。
+// 返回 false 表示结果已过期（租约丢失或版本不匹配）。
+func (s *Store) MarkCompleted(
+	ctx context.Context,
+	taskID int64,
+	attempt int,
+	value string,
+) (bool, error) {
+
+	queryCtx, cancel := context.WithTimeout(
+		ctx, 3*time.Second,
+	)
+	defer cancel()
+
+	result, err := s.db.ExecContext(queryCtx, `
+		UPDATE tasks
+		SET status = 'completed',
+		    result = ?,
+		    lease_expires_at = NULL,
+		    next_run_at = NULL
+		WHERE id = ?
+		  AND status = 'running'
+		  AND attempt = ?
+		  AND lease_expires_at > NOW(6)
+	`, value, taskID, attempt)
+
+	if err != nil {
+		return false, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+
+	return affected > 0, nil
+}
+
+// MarkFailedPermanently 标记永久失败。
+// 返回 false 表示结果已过期。
+func (s *Store) MarkFailedPermanently(
+	ctx context.Context,
+	taskID int64,
+	attempt int,
+) (bool, error) {
+
+	queryCtx, cancel := context.WithTimeout(
+		ctx, 3*time.Second,
+	)
+	defer cancel()
+
+	result, err := s.db.ExecContext(queryCtx, `
+		UPDATE tasks
+		SET status = 'failed',
+		    lease_expires_at = NULL,
+		    next_run_at = NULL
+		WHERE id = ?
+		  AND status = 'running'
+		  AND attempt = ?
+		  AND lease_expires_at > NOW(6)
+	`, taskID, attempt)
+
+	if err != nil {
+		return false, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+
+	return affected > 0, nil
+}
+
+// ScheduleRetry 安排下一次执行。
+// 返回 false 表示结果已过期。
+func (s *Store) ScheduleRetry(
+	ctx context.Context,
+	taskID int64,
+	attempt int,
+	delaySeconds int,
+) (bool, error) {
+
+	queryCtx, cancel := context.WithTimeout(
+		ctx, 3*time.Second,
+	)
+	defer cancel()
+
+	result, err := s.db.ExecContext(queryCtx, `
+		UPDATE tasks
+		SET status = 'pending',
+		    lease_expires_at = NULL,
+		    next_run_at =
+		        DATE_ADD(NOW(6), INTERVAL ? SECOND)
+		WHERE id = ?
+		  AND status = 'running'
+		  AND attempt = ?
+		  AND lease_expires_at > NOW(6)
+	`, delaySeconds, taskID, attempt)
+
+	if err != nil {
+		return false, err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+
+	return affected > 0, nil
+}
+
+// CreateTask 在同一事务内创建任务和 Outbox 事件。
+func (s *Store) CreateTask(
+	ctx context.Context,
+	name string,
+	description string,
+) (task.Task, error) {
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return task.Task{}, err
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO tasks (name, description, status)
+		VALUES (?, ?, 'pending')
+	`, name, description)
+	if err != nil {
+		return task.Task{}, err
+	}
+
+	taskID, err := result.LastInsertId()
+	if err != nil {
+		return task.Task{}, err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO outbox_events (task_id, event_type)
+		VALUES (?, 'task.created')
+	`, taskID)
+	if err != nil {
+		return task.Task{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return task.Task{}, err
+	}
+
+	return task.Task{
+		ID:          taskID,
+		Name:        name,
+		Description: description,
+		Status:      "pending",
+	}, nil
+}
+
+// ListTasks 返回最近的任务列表。
+func (s *Store) ListTasks(
+	ctx context.Context,
+	limit int,
+) ([]task.Task, error) {
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			id,
+			name,
+			description,
+			status,
+			attempt,
+			max_attempts,
+			result
+		FROM tasks
+		ORDER BY id DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	tasks := make([]task.Task, 0)
+
+	for rows.Next() {
+		var t task.Task
+		var result sql.NullString
+
+		err := rows.Scan(
+			&t.ID,
+			&t.Name,
+			&t.Description,
+			&t.Status,
+			&t.Attempt,
+			&t.MaxAttempts,
+			&result,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		if result.Valid {
+			t.Result = &result.String
+		}
+
+		tasks = append(tasks, t)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return tasks, nil
+}
+
+// GetTask 按 ID 查询任务，不存在时返回 ErrNotFound。
+func (s *Store) GetTask(
+	ctx context.Context,
+	taskID int64,
+) (*task.Task, error) {
+
+	var t task.Task
+	var result sql.NullString
+
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			id,
+			name,
+			description,
+			status,
+			attempt,
+			max_attempts,
+			result
+		FROM tasks
+		WHERE id = ?
+	`, taskID).Scan(
+		&t.ID,
+		&t.Name,
+		&t.Description,
+		&t.Status,
+		&t.Attempt,
+		&t.MaxAttempts,
+		&result,
+	)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if result.Valid {
+		t.Result = &result.String
+	}
+
+	return &t, nil
+}

@@ -1,0 +1,23 @@
+# 编译产物
+/taskflow
+/taskflow.exe
+*.exe
+*.test
+*.out
+
+# 覆盖率
+coverage.out
+coverage.html
+
+# 依赖目录（Go Modules 不需要提交 vendor，除非主动 vendor）
+/vendor/
+
+# 本地配置与环境变量
+.env
+.env.*
+!.env.example
+
+# IDE / 系统文件
+.idea/
+.vscode/
+.DS_Store

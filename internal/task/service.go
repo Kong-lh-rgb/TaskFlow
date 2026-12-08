@@ -1,0 +1,314 @@
+// Package task 是业务层：
+// 负责任务认领后的执行、心跳续租、结果持久化与失败重试。
+// 它只依赖 Repository 接口，不感知 MySQL / RabbitMQ 等基础设施。
+package task
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+)
+
+const (
+	// LeaseSeconds 是任务执行租约长度。
+	LeaseSeconds = 20
+
+	// HeartbeatInterval 是心跳续租间隔。
+	HeartbeatInterval = 5 * time.Second
+
+	maxRetryDelay = 64
+)
+
+// Repository 是业务层依赖的任务存储接口，
+// 由 internal/store 实现。
+type Repository interface {
+	// ClaimTask 在事务中认领任务。
+	// taskID > 0 时只认领指定任务，否则认领下一个可执行任务。
+	// 返回 (nil, nil) 表示当前没有可认领的任务。
+	ClaimTask(ctx context.Context, taskID int64) (*Task, error)
+
+	// RenewLease 续租。返回 false 表示租约已丢失。
+	RenewLease(
+		ctx context.Context,
+		taskID int64,
+		attempt int,
+	) (bool, error)
+
+	// MarkCompleted 持久化执行结果。
+	// 返回 false 表示结果已过期（租约丢失或版本不匹配）。
+	MarkCompleted(
+		ctx context.Context,
+		taskID int64,
+		attempt int,
+		result string,
+	) (bool, error)
+
+	// MarkFailedPermanently 标记永久失败。
+	// 返回 false 表示结果已过期。
+	MarkFailedPermanently(
+		ctx context.Context,
+		taskID int64,
+		attempt int,
+	) (bool, error)
+
+	// ScheduleRetry 安排下一次执行。
+	// 返回 false 表示结果已过期。
+	ScheduleRetry(
+		ctx context.Context,
+		taskID int64,
+		attempt int,
+		delaySeconds int,
+	) (bool, error)
+}
+
+// Service 实现任务的执行编排。
+type Service struct {
+	repo Repository
+}
+
+// NewService 创建任务业务服务。
+func NewService(repo Repository) *Service {
+	return &Service{repo: repo}
+}
+
+// ProcessNext 领取并执行下一个可执行任务（MySQL 轮询兜底）。
+func (s *Service) ProcessNext(
+	ctx context.Context,
+	workerID int,
+) error {
+	t, err := s.repo.ClaimTask(ctx, 0)
+	if err != nil {
+		return err
+	}
+	if t == nil {
+		return nil
+	}
+
+	_, err = s.runClaimed(ctx, workerID, t)
+	return err
+}
+
+// ProcessByID 按 RabbitMQ 消息中的 task_id 认领并执行指定任务。
+// 任务当前不可执行时返回 OutcomeNotRunnable 而不是错误，
+// 调用方可以安全 ACK（MySQL 中已有权威状态）。
+func (s *Service) ProcessByID(
+	ctx context.Context,
+	workerID int,
+	taskID int64,
+) (Outcome, error) {
+	t, err := s.repo.ClaimTask(ctx, taskID)
+	if err != nil {
+		return OutcomeUnknown, err
+	}
+	if t == nil {
+		return OutcomeNotRunnable, nil
+	}
+
+	return s.runClaimed(ctx, workerID, t)
+}
+
+// runClaimed 执行一个已经认领的任务：
+// 复用 Executor、心跳、结果持久化与失败重试逻辑。
+func (s *Service) runClaimed(
+	ctx context.Context,
+	workerID int,
+	t *Task,
+) (Outcome, error) {
+
+	taskID := t.ID
+	attempt := t.Attempt
+	maxAttempts := t.MaxAttempts
+
+	log.Printf(
+		"Worker %d claimed task=%d attempt=%d/%d",
+		workerID, taskID, attempt, maxAttempts,
+	)
+
+	// ==============================
+	// 1. 启动真正的业务 Executor
+	// ==============================
+
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+
+	type executionResult struct {
+		value string
+		err   error
+	}
+
+	resultCh := make(chan executionResult, 1)
+
+	go func() {
+		value, err := executeTask(execCtx, t.Name, t.Description)
+		resultCh <- executionResult{
+			value: value,
+			err:   err,
+		}
+	}()
+
+	// ==============================
+	// 2. 心跳续租 + 等待执行结果
+	// ==============================
+
+	heartbeat := time.NewTicker(HeartbeatInterval)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+
+		case <-ctx.Done():
+			return OutcomeCancelled, ctx.Err()
+
+		case <-heartbeat.C:
+			ok, err := s.repo.RenewLease(ctx, taskID, attempt)
+			if err != nil {
+				return OutcomeUnknown, fmt.Errorf(
+					"task %d heartbeat failed: %w",
+					taskID, err,
+				)
+			}
+
+			if !ok {
+				log.Printf(
+					"Worker %d lost lease: task=%d attempt=%d",
+					workerID, taskID, attempt,
+				)
+				return OutcomeLeaseLost, nil
+			}
+
+			log.Printf(
+				"Worker %d heartbeat: task=%d attempt=%d",
+				workerID, taskID, attempt,
+			)
+
+		case execution := <-resultCh:
+			if execution.err != nil {
+				log.Printf(
+					"Worker %d execution failed: task=%d error=%v",
+					workerID, taskID, execution.err,
+				)
+
+				return s.markFailed(
+					ctx, taskID, attempt, maxAttempts, workerID,
+				)
+			}
+
+			return s.markCompleted(
+				ctx, taskID, attempt, workerID, execution.value,
+			)
+		}
+	}
+}
+
+// markCompleted 持久化成功结果。
+func (s *Service) markCompleted(
+	ctx context.Context,
+	taskID int64,
+	attempt int,
+	workerID int,
+	value string,
+) (Outcome, error) {
+
+	ok, err := s.repo.MarkCompleted(ctx, taskID, attempt, value)
+	if err != nil {
+		return OutcomeUnknown, err
+	}
+
+	if !ok {
+		log.Printf(
+			"Worker %d stale completion: task=%d attempt=%d",
+			workerID, taskID, attempt,
+		)
+		return OutcomeCompleted, nil
+	}
+
+	log.Printf(
+		"Worker %d completed task=%d result=%s",
+		workerID, taskID, value,
+	)
+
+	return OutcomeCompleted, nil
+}
+
+// markFailed 根据剩余次数决定永久失败或指数退避重试。
+func (s *Service) markFailed(
+	ctx context.Context,
+	taskID int64,
+	attempt int,
+	maxAttempts int,
+	workerID int,
+) (Outcome, error) {
+
+	// 达到最大次数：永久失败
+	if attempt >= maxAttempts {
+		ok, err := s.repo.MarkFailedPermanently(
+			ctx, taskID, attempt,
+		)
+		if err != nil {
+			return OutcomeUnknown, err
+		}
+
+		if !ok {
+			log.Printf(
+				"Worker %d stale failure: task=%d",
+				workerID, taskID,
+			)
+			return OutcomeFailed, nil
+		}
+
+		log.Printf(
+			"Worker %d task=%d FAILED permanently",
+			workerID, taskID,
+		)
+
+		return OutcomeFailed, nil
+	}
+
+	// 尚未达到最大次数：指数退避
+	delay := retryDelay(attempt)
+
+	ok, err := s.repo.ScheduleRetry(
+		ctx, taskID, attempt, delay,
+	)
+	if err != nil {
+		return OutcomeUnknown, err
+	}
+
+	if !ok {
+		log.Printf(
+			"Worker %d stale failure: task=%d",
+			workerID, taskID,
+		)
+		return OutcomeRetryScheduled, nil
+	}
+
+	log.Printf(
+		"Worker %d task=%d failed attempt=%d; retry in %ds",
+		workerID, taskID, attempt, delay,
+	)
+
+	return OutcomeRetryScheduled, nil
+}
+
+// ==============================
+// 指数退避
+// ==============================
+
+// 第一次失败等 2 秒
+// 第二次失败等 4 秒
+// 第三次失败等 8 秒
+// 最多等待 64 秒
+func retryDelay(attempt int) int {
+	delay := 2
+
+	for i := 1; i < attempt && delay < maxRetryDelay; i++ {
+		delay *= 2
+	}
+
+	if delay > maxRetryDelay {
+		return maxRetryDelay
+	}
+
+	return delay
+}
