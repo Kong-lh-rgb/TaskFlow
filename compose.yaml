@@ -1,0 +1,104 @@
+# TaskFlow 多容器部署。
+# 项目名固定为 taskflow-stack，与已有的 taskflow-mysql / taskflow-rabbitmq
+# 容器及其数据卷完全隔离。不要执行 docker compose down -v。
+
+name: taskflow-stack
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: taskflow-stack-app:local
+  restart: unless-stopped
+  networks:
+    - taskflow
+
+x-app-env: &app-env
+  TASKFLOW_DSN: "${MYSQL_USER:-taskflow}:${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}@tcp(mysql:3306)/${MYSQL_DATABASE:-taskflow}?charset=utf8mb4&parseTime=true&loc=Local"
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-taskflow}
+      MYSQL_USER: ${MYSQL_USER:-taskflow}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # 仅在全新数据卷首次初始化时执行
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks:
+      - taskflow
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-taskflow}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+    networks:
+      - taskflow
+
+  api:
+    <<: *app
+    command: ["-role=api"]
+    environment:
+      <<: *app-env
+      TASKFLOW_PORT: "8081"
+      TASKFLOW_AMQP_URL: "amqp://${RABBITMQ_DEFAULT_USER:-taskflow}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}@rabbitmq:5672/"
+    ports:
+      - "8081:8081"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  worker:
+    <<: *app
+    command: ["-role=worker"]
+    environment:
+      <<: *app-env
+      TASKFLOW_AMQP_URL: "amqp://${RABBITMQ_DEFAULT_USER:-taskflow}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}@rabbitmq:5672/"
+    # 不发布端口；通过 --scale worker=N 横向扩容
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  scheduler:
+    <<: *app
+    command: ["-role=scheduler"]
+    environment:
+      # 只依赖 MySQL，不接触 RabbitMQ
+      <<: *app-env
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+networks:
+  taskflow:
+    driver: bridge
+
+volumes:
+  mysql-data:
+  rabbitmq-data:

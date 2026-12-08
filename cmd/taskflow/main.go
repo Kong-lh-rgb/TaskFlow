@@ -1,10 +1,11 @@
 // Command taskflow 是 TaskFlow 的进程入口：
-// 只负责装配依赖、启动后台循环、HTTP 服务与优雅退出。
+// 按 -role 装配依赖、启动对应组件并处理优雅退出。
 package main
 
 import (
 	"context"
 	"errors"
+	"flag"
 	"log"
 	"net/http"
 	"os/signal"
@@ -20,7 +21,57 @@ import (
 	"taskflow/internal/task"
 )
 
+// app 保存当前角色启动的组件及其生命周期句柄。
+// 未启动的组件对应字段保持 nil / 零值。
+type app struct {
+	role       role
+	instanceID string
+
+	// HTTP（api / all）
+	server *http.Server
+
+	// MySQL 轮询 Worker（worker / all）
+	workerCtx     context.Context
+	cancelWorkers context.CancelFunc
+	stopWorkers   chan struct{}
+	workerWG      sync.WaitGroup
+
+	// RabbitMQ Consumer（worker / all）
+	consumerCtx     context.Context
+	cancelConsumers context.CancelFunc
+	stopConsumers   chan struct{}
+	consumerWG      sync.WaitGroup
+
+	// Recovery（scheduler / all）
+	recoveryCtx    context.Context
+	cancelRecovery context.CancelFunc
+	recoveryWG     sync.WaitGroup
+
+	// Outbox Publisher（api / all）
+	outboxCtx    context.Context
+	cancelOutbox context.CancelFunc
+	outboxWG     sync.WaitGroup
+}
+
 func main() {
+	roleFlag := flag.String(
+		"role",
+		string(roleAll),
+		"process role: all|api|worker|scheduler",
+	)
+	flag.Parse()
+
+	r, err := parseRole(*roleFlag)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	instanceID := resolveInstanceID()
+	log.Printf(
+		"TaskFlow starting: role=%s instance=%s",
+		r, instanceID,
+	)
+
 	// 1. 加载配置并连接 MySQL
 	cfg, err := config.Load()
 	if err != nil {
@@ -31,74 +82,20 @@ func main() {
 	if err != nil {
 		log.Fatal("MySQL connection failed: ", err)
 	}
+
+	// MySQL 必须在所有使用它的 goroutine 退出后关闭。
 	defer st.Close()
 
-	log.Println("MySQL connected")
-
-	svc := task.NewServiceWithBusiness(st, st)
-
-	// 2. Worker 生命周期
-	workerCtx, cancelWorkers := context.WithCancel(
-		context.Background(),
-	)
-	defer cancelWorkers()
-
-	// 关闭该 channel 表示停止领取新任务，
-	// 不会立即取消已经在执行的任务。
-	stopWorkers := make(chan struct{})
-	var workerWG sync.WaitGroup
-
-	lifecycle.StartWorkers(
-		workerCtx,
-		stopWorkers,
-		svc,
-		lifecycle.DefaultWorkerCount,
-		&workerWG,
+	log.Printf(
+		"MySQL connected: role=%s instance=%s",
+		r, instanceID,
 	)
 
-	// 3. Recovery 生命周期
-	recoveryCtx, cancelRecovery := context.WithCancel(
-		context.Background(),
-	)
-	var recoveryWG sync.WaitGroup
+	// 2. 按角色装配并启动组件
+	a := newApp(r, cfg, st, instanceID)
+	a.logReady()
 
-	lifecycle.StartRecovery(recoveryCtx, st, &recoveryWG)
-
-	// 4. Outbox Publisher 生命周期
-	outboxCtx, cancelOutbox := context.WithCancel(
-		context.Background(),
-	)
-	var outboxWG sync.WaitGroup
-
-	lifecycle.StartOutboxPublisher(
-		outboxCtx, st, cfg.AMQPURL, &outboxWG,
-	)
-
-	// 5. RabbitMQ Consumer 生命周期
-	consumerCtx, cancelConsumers := context.WithCancel(
-		context.Background(),
-	)
-	stopConsumers := make(chan struct{})
-	var consumerWG sync.WaitGroup
-
-	mq.StartConsumers(
-		consumerCtx,
-		stopConsumers,
-		cfg.AMQPURL,
-		svc,
-		&consumerWG,
-	)
-
-	// 6. HTTP 服务
-	handler := httpapi.New(st)
-
-	server := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           handler.Routes(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	// 7. 捕获退出信号
+	// 3. 捕获退出信号
 	sigCtx, stopSignal := signal.NotifyContext(
 		context.Background(),
 		syscall.SIGINT,
@@ -106,61 +103,260 @@ func main() {
 	)
 	defer stopSignal()
 
-	serverErr := make(chan error, 1)
-
-	go func() {
-		log.Printf("Server running on :%s", cfg.Port)
-
-		err := server.ListenAndServe()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErr <- err
-		}
-	}()
+	serverErr := a.startHTTP()
 
 	select {
 	case <-sigCtx.Done():
-		log.Println("Shutdown signal received")
+		log.Printf(
+			"Shutdown signal received: role=%s instance=%s",
+			r, instanceID,
+		)
 	case err := <-serverErr:
-		log.Printf("HTTP server failed: %v", err)
+		log.Printf(
+			"HTTP server failed: role=%s instance=%s error=%v",
+			r, instanceID, err,
+		)
 	}
 
 	// 恢复默认信号行为，第二次 Ctrl+C 可强制终止
 	stopSignal()
 
-	// 8. 先停止 HTTP 服务
-	shutdownCtx, cancelShutdown := context.WithTimeout(
-		context.Background(),
-		5*time.Second,
+	// 4. 按依赖倒序优雅退出
+	a.shutdown()
+
+	log.Printf(
+		"TaskFlow stopped: role=%s instance=%s",
+		r, instanceID,
 	)
+}
 
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("HTTP shutdown error: %v", err)
-		_ = server.Close()
+// newApp 按角色启动组件。每个角色只初始化自己需要的依赖：
+// scheduler 不会创建 Service、不会接触 RabbitMQ 配置。
+func newApp(
+	r role,
+	cfg config.Config,
+	st *store.Store,
+	instanceID string,
+) *app {
+	a := &app{role: r, instanceID: instanceID}
+
+	// api / all：HTTP 接口
+	if r.startsHTTP() {
+		handler := httpapi.New(st)
+
+		a.server = &http.Server{
+			Addr:              ":" + cfg.Port,
+			Handler:           handler.Routes(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
 	}
-	cancelShutdown()
 
-	log.Println("HTTP server stopped")
+	// worker / all：轮询 Worker 与 Consumer 共享同一个 Service
+	if r.startsPollingWorkers() || r.startsConsumers() {
+		svc := task.NewServiceWithBusiness(st, st)
 
-	// 9. 停止领取新任务（Worker 和 Consumer），
-	// 但允许正在执行的任务继续运行
-	close(stopWorkers)
-	close(stopConsumers)
-	log.Println("Worker/Consumer draining started")
+		if r.startsPollingWorkers() {
+			a.workerCtx, a.cancelWorkers = context.WithCancel(
+				context.Background(),
+			)
+
+			// 关闭该 channel 表示停止领取新任务，
+			// 不会立即取消已经在执行的任务。
+			a.stopWorkers = make(chan struct{})
+
+			lifecycle.StartWorkers(
+				a.workerCtx,
+				a.stopWorkers,
+				svc,
+				lifecycle.DefaultWorkerCount,
+				&a.workerWG,
+			)
+		}
+
+		if r.startsConsumers() {
+			a.consumerCtx, a.cancelConsumers = context.WithCancel(
+				context.Background(),
+			)
+			a.stopConsumers = make(chan struct{})
+
+			mq.StartConsumers(
+				a.consumerCtx,
+				a.stopConsumers,
+				cfg.AMQPURL,
+				svc,
+				&a.consumerWG,
+			)
+		}
+	}
+
+	// scheduler / all：Recovery
+	if r.startsRecovery() {
+		a.recoveryCtx, a.cancelRecovery = context.WithCancel(
+			context.Background(),
+		)
+
+		lifecycle.StartRecovery(
+			a.recoveryCtx, st, &a.recoveryWG,
+		)
+	}
+
+	// api / all：Outbox Publisher
+	if r.startsOutbox() {
+		a.outboxCtx, a.cancelOutbox = context.WithCancel(
+			context.Background(),
+		)
+
+		lifecycle.StartOutboxPublisher(
+			a.outboxCtx, st, cfg.AMQPURL, &a.outboxWG,
+		)
+	}
+
+	return a
+}
+
+// logReady 打印当前角色实际启用的组件。
+func (a *app) logReady() {
+	log.Printf(
+		"TaskFlow ready: role=%s instance=%s http=%t outbox=%t polling_workers=%t consumers=%t recovery=%t",
+		a.role,
+		a.instanceID,
+		a.server != nil,
+		a.cancelOutbox != nil,
+		a.stopWorkers != nil,
+		a.stopConsumers != nil,
+		a.cancelRecovery != nil,
+	)
+}
+
+// startHTTP 启动 HTTP 服务。
+// 非 HTTP 角色不会创建 listener，返回 nil channel。
+func (a *app) startHTTP() <-chan error {
+	if a.server == nil {
+		return nil
+	}
+
+	serverErr := make(chan error, 1)
+
+	go func() {
+		log.Printf(
+			"HTTP server listening: role=%s instance=%s addr=%s",
+			a.role, a.instanceID, a.server.Addr,
+		)
+
+		err := a.server.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	return serverErr
+}
+
+// shutdown 按依赖倒序停止组件。
+// 返回时所有使用数据库的 goroutine 都已退出，
+// 调用方随后才执行 db.Close()。
+func (a *app) shutdown() {
+	// 1. 先停止 HTTP 服务
+	if a.server != nil {
+		shutdownCtx, cancelShutdown := context.WithTimeout(
+			context.Background(), 5*time.Second,
+		)
+
+		if err := a.server.Shutdown(shutdownCtx); err != nil {
+			log.Printf(
+				"HTTP shutdown error: role=%s instance=%s error=%v",
+				a.role, a.instanceID, err,
+			)
+			_ = a.server.Close()
+		}
+		cancelShutdown()
+
+		log.Printf(
+			"HTTP server stopped: role=%s instance=%s",
+			a.role, a.instanceID,
+		)
+	}
+
+	// 2. 停止接单并排空正在执行的任务
+	a.drainIntake()
+
+	// 3. 停止 Recovery
+	if a.cancelRecovery != nil {
+		a.cancelRecovery()
+		a.recoveryWG.Wait()
+
+		log.Printf(
+			"Recovery stopped: role=%s instance=%s",
+			a.role, a.instanceID,
+		)
+	}
+
+	// 4. 停止 Outbox Publisher（在关闭数据库之前）
+	if a.cancelOutbox != nil {
+		a.cancelOutbox()
+		a.outboxWG.Wait()
+
+		log.Printf(
+			"Outbox Publisher stopped: role=%s instance=%s",
+			a.role, a.instanceID,
+		)
+	}
+}
+
+// drainIntake 关闭停止信号，等待 Worker / Consumer 排空；
+// 超时后取消正在执行的任务，保留现有退出时间限制。
+func (a *app) drainIntake() {
+	type drainGroup struct {
+		name   string
+		stop   chan struct{}
+		cancel context.CancelFunc
+		wg     *sync.WaitGroup
+	}
+
+	groups := make([]drainGroup, 0, 2)
+
+	if a.stopWorkers != nil {
+		groups = append(groups, drainGroup{
+			name:   "workers",
+			stop:   a.stopWorkers,
+			cancel: a.cancelWorkers,
+			wg:     &a.workerWG,
+		})
+	}
+
+	if a.stopConsumers != nil {
+		groups = append(groups, drainGroup{
+			name:   "consumers",
+			stop:   a.stopConsumers,
+			cancel: a.cancelConsumers,
+			wg:     &a.consumerWG,
+		})
+	}
+
+	if len(groups) == 0 {
+		return
+	}
+
+	for _, g := range groups {
+		close(g.stop)
+	}
+
+	log.Printf(
+		"Worker/Consumer draining started: role=%s instance=%s",
+		a.role, a.instanceID,
+	)
 
 	drainDone := make(chan struct{})
 	var drainWG sync.WaitGroup
 
-	drainWG.Add(2)
+	drainWG.Add(len(groups))
 
-	go func() {
-		workerWG.Wait()
-		drainWG.Done()
-	}()
-
-	go func() {
-		consumerWG.Wait()
-		drainWG.Done()
-	}()
+	for _, g := range groups {
+		go func(g drainGroup) {
+			g.wg.Wait()
+			drainWG.Done()
+		}(g)
+	}
 
 	go func() {
 		drainWG.Wait()
@@ -174,8 +370,10 @@ func main() {
 
 	case <-time.After(10 * time.Second):
 		log.Println("Drain timeout, cancelling tasks")
-		cancelWorkers()
-		cancelConsumers()
+
+		for _, g := range groups {
+			g.cancel()
+		}
 
 		// 允许执行中的任务响应取消信号
 		select {
@@ -185,17 +383,4 @@ func main() {
 			log.Println("Cancellation timeout")
 		}
 	}
-
-	// 10. 停止 Recovery
-	cancelRecovery()
-	recoveryWG.Wait()
-
-	log.Println("Recovery stopped")
-
-	// 11. 停止 Outbox Publisher（在关闭数据库之前）
-	cancelOutbox()
-	outboxWG.Wait()
-
-	log.Println("Outbox Publisher stopped")
-	log.Println("TaskFlow stopped")
 }
