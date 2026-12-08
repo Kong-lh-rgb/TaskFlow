@@ -64,12 +64,35 @@ type Repository interface {
 
 // Service 实现任务的执行编排。
 type Service struct {
-	repo Repository
+	repo   Repository
+	points PointExecutor
+
+	// postExecutionHook 仅用于可靠性测试注入故障，
+	// 例如模拟 Worker 在业务提交后、任务完成落库前崩溃。
+	// 生产环境必须保持 nil。
+	postExecutionHook func(taskID int64)
 }
 
-// NewService 创建任务业务服务。
+// NewService 创建任务业务服务（不含 add-points 业务执行器）。
 func NewService(repo Repository) *Service {
 	return &Service{repo: repo}
+}
+
+// NewServiceWithBusiness 创建带业务执行器的任务服务。
+// add-points 任务需要 points 非 nil。
+func NewServiceWithBusiness(
+	repo Repository,
+	points PointExecutor,
+) *Service {
+	return &Service{repo: repo, points: points}
+}
+
+// SetPostExecutionHook 设置“业务执行成功、任务完成落库之前”的钩子。
+// 仅供故障注入测试使用，默认不启用；生产代码不要调用。
+func (s *Service) SetPostExecutionHook(
+	hook func(taskID int64),
+) {
+	s.postExecutionHook = hook
 }
 
 // ProcessNext 领取并执行下一个可执行任务（MySQL 轮询兜底）。
@@ -140,7 +163,7 @@ func (s *Service) runClaimed(
 	resultCh := make(chan executionResult, 1)
 
 	go func() {
-		value, err := executeTask(execCtx, t.Name, t.Description)
+		value, err := s.executeClaimed(execCtx, t)
 		resultCh <- executionResult{
 			value: value,
 			err:   err,
@@ -192,6 +215,12 @@ func (s *Service) runClaimed(
 				return s.markFailed(
 					ctx, taskID, attempt, maxAttempts, workerID,
 				)
+			}
+
+			// 业务已经执行并提交，但任务尚未标记完成。
+			// 故障注入测试在此处模拟 Worker 崩溃。
+			if s.postExecutionHook != nil {
+				s.postExecutionHook(taskID)
 			}
 
 			return s.markCompleted(

@@ -3,14 +3,22 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"taskflow/internal/store"
+	"taskflow/internal/task"
+)
+
+const (
+	idempotencyKeyHeader = "Idempotency-Key"
+	maxIdempotencyKeyLen = 128
 )
 
 // Handler 持有 HTTP 层依赖。
@@ -58,11 +66,17 @@ func (h *Handler) tasksHandler(
 	}
 }
 
-// 创建任务
+// 创建任务（幂等）
 func (h *Handler) createTaskHandler(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
+	key := r.Header.Get(idempotencyKeyHeader)
+	if err := validateIdempotencyKey(key); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	var req createTaskRequest
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -76,18 +90,89 @@ func (h *Handler) createTaskHandler(
 		return
 	}
 
-	t, err := h.store.CreateTask(
-		r.Context(), req.Name, req.Description,
+	// 对规范化后的参数计算指纹，避免 JSON 字段顺序影响结果。
+	requestHash := task.Fingerprint(req.Name, req.Description)
+
+	t, created, err := h.store.CreateTaskIdempotent(
+		r.Context(),
+		key,
+		requestHash,
+		req.Name,
+		req.Description,
 	)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, store.ErrIdempotencyConflict):
+		http.Error(
+			w,
+			"Idempotency key reused with different request parameters",
+			http.StatusUnprocessableEntity,
+		)
+		return
+
+	case errors.Is(err, store.ErrRetryable),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, context.Canceled):
+		// 锁等待超时、死锁或请求取消：不能误报成功
+		log.Printf("Create task not committed: %v", err)
+		http.Error(
+			w,
+			"Temporary database failure, please retry",
+			http.StatusServiceUnavailable,
+		)
+		return
+
+	case err != nil:
 		log.Printf("Create task failed: %v", err)
 		http.Error(w, "Database error", http.StatusInternalServerError)
 		return
 	}
 
-	log.Printf("Task %d created with outbox event", t.ID)
+	if !created {
+		// 命中已提交的幂等记录：返回原任务
+		log.Printf(
+			"Task %d reused via Idempotency-Key", t.ID,
+		)
+		writeJSON(w, http.StatusOK, t)
+		return
+	}
 
+	log.Printf("Task %d created with outbox event", t.ID)
 	writeJSON(w, http.StatusCreated, t)
+}
+
+// validateIdempotencyKey 要求非空、长度受限、字符集安全。
+func validateIdempotencyKey(key string) error {
+	if key == "" {
+		return fmt.Errorf("%s header is required", idempotencyKeyHeader)
+	}
+
+	if len(key) > maxIdempotencyKeyLen {
+		return fmt.Errorf(
+			"%s must be at most %d characters",
+			idempotencyKeyHeader, maxIdempotencyKeyLen,
+		)
+	}
+
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+
+		isAlnum := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9')
+
+		if isAlnum || c == '-' || c == '_' ||
+			c == '.' || c == ':' {
+			continue
+		}
+
+		return fmt.Errorf(
+			"%s contains invalid characters",
+			idempotencyKeyHeader,
+		)
+	}
+
+	return nil
 }
 
 // 查询任务列表

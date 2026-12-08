@@ -246,6 +246,8 @@ func (s *Store) ScheduleRetry(
 }
 
 // CreateTask 在同一事务内创建任务和 Outbox 事件。
+// 不提供幂等语义，仅供内部/测试使用；HTTP 入口请使用
+// CreateTaskIdempotent。
 func (s *Store) CreateTask(
 	ctx context.Context,
 	name string,
@@ -258,23 +260,9 @@ func (s *Store) CreateTask(
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `
-		INSERT INTO tasks (name, description, status)
-		VALUES (?, ?, 'pending')
-	`, name, description)
-	if err != nil {
-		return task.Task{}, err
-	}
-
-	taskID, err := result.LastInsertId()
-	if err != nil {
-		return task.Task{}, err
-	}
-
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO outbox_events (task_id, event_type)
-		VALUES (?, 'task.created')
-	`, taskID)
+	taskID, err := insertTaskAndOutbox(
+		ctx, tx, name, description,
+	)
 	if err != nil {
 		return task.Task{}, err
 	}

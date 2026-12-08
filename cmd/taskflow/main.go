@@ -35,7 +35,7 @@ func main() {
 
 	log.Println("MySQL connected")
 
-	svc := task.NewService(st)
+	svc := task.NewServiceWithBusiness(st, st)
 
 	// 2. Worker 生命周期
 	workerCtx, cancelWorkers := context.WithCancel(
