@@ -1,6 +1,7 @@
 # 编译产物
 /taskflow
 /taskflow.exe
+/benchmark
 *.exe
 *.test
 *.out
@@ -11,6 +12,9 @@ coverage.html
 
 # 依赖目录（Go Modules 不需要提交 vendor，除非主动 vendor）
 /vendor/
+
+# 压测生成的数据、日志与报告（保留在本地）
+/bench-results/
 
 # 本地配置与环境变量
 .env

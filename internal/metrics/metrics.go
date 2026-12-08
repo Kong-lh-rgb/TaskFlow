@@ -68,8 +68,9 @@ func New() *Metrics {
 				Name: "taskflow_task_duration_seconds",
 				Help: "Executor wall-clock duration per task attempt (execution only, not queue waiting).",
 				Buckets: []float64{
-					0.005, 0.01, 0.025, 0.05, 0.1, 0.25,
-					0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300,
+					0.0025, 0.005, 0.01, 0.02, 0.05, 0.1,
+					0.25, 0.5, 1, 1.5, 2, 2.5, 3, 5,
+					10, 20, 30, 60, 120, 300,
 				},
 			},
 			[]string{"task_type"},

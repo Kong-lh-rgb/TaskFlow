@@ -206,3 +206,30 @@ TASKFLOW_METRICS_ADDR=127.0.0.1:9191 go run ./cmd/taskflow -role=worker
   `sum()` 之后仍不等于 MySQL 中全局 `running` 任务数。
 - Counter 是进程内指标，进程重启会重置；查询请使用 `rate` / `increase`。
 - RabbitMQ 队列积压需要 exporter，属于下一阶段，Dashboard 中未伪造该指标。
+
+## 性能基准（第一轮）
+
+完整报告与原始数据保存在本地的
+`bench-results/20261208-155121/`（含 `REPORT.md`、`results.csv`、逐任务 CSV、
+Prometheus 快照和资源采样）。`bench-results/` 已被 Git 忽略，不上传 GitHub。
+
+工具：
+
+- `scripts/benchmark/main.go`：Go 压测客户端，唯一 Idempotency-Key、
+  受控提交速率、直连 MySQL 跟踪终态、读取 Prometheus 直方图。
+- `scripts/benchmark/run_matrix.py`：调整 Worker 副本、warmup、收敛等待、
+  资源采样、生成汇总。
+- `scripts/benchmark/sql/transitions.sql`：仅用于压测的状态变更观测表与触发器，
+  **不修改 TaskFlow 调度逻辑**；压测后已删除触发器。
+
+复现（Apple Silicon / 当前 Compose 网络）：
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go build -trimpath -o bench-results/bin/benchmark-linux-arm64 ./scripts/benchmark
+python3 scripts/benchmark/run_matrix.py --phase all
+```
+
+注意：压测期间需停止宿主 Worker/Scheduler，避免与本项目 Compose 任务竞争；
+不要为压测执行 `docker compose down -v`；实验会重建 app 镜像与容器，
+但不会删除 MySQL / RabbitMQ 数据卷。
