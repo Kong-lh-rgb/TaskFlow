@@ -1,16 +1,18 @@
 // Package httpapi 是 HTTP 接口层：
 // 负责请求解析、参数校验与响应编码，业务操作委托给 store。
+// 使用 Gin 作为路由与中间件框架，但服务仍由 cmd 中的 http.Server 托管。
 package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/gin-gonic/gin"
 
 	"taskflow/internal/store"
 	"taskflow/internal/task"
@@ -31,12 +33,69 @@ func New(st *store.Store) *Handler {
 	return &Handler{store: st}
 }
 
-// Routes 返回注册好路由的 http.Handler。
+// Routes 返回注册好路由与中间件的 http.Handler。
+//
+// Gin 只负责路由和请求处理；监听、超时与优雅退出仍由
+// cmd/taskflow 中的 http.Server 负责，因此这里不调用 Run()。
 func (h *Handler) Routes() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/tasks", h.tasksHandler)
-	mux.HandleFunc("/tasks/", h.getTaskHandler)
-	return mux
+	gin.SetMode(gin.ReleaseMode)
+
+	r := gin.New()
+
+	// Logger 只记录方法、路径、状态码、耗时等元数据，
+	// 不记录请求体或请求头，避免泄漏 Idempotency-Key 等内容。
+	r.Use(gin.Logger(), gin.Recovery())
+
+	// 保留原 ServeMux 行为：不做尾斜杠重定向。
+	r.RedirectTrailingSlash = false
+	r.HandleMethodNotAllowed = true
+
+	r.POST("/tasks", h.createTask)
+	r.GET("/tasks", h.listTasks)
+	r.GET("/tasks/:id", h.getTask)
+
+	// 路径存在但方法不支持 → 405，保留 Allow 头。
+	r.NoMethod(func(c *gin.Context) {
+		switch {
+		case c.Request.URL.Path == "/tasks":
+			c.Header("Allow", "GET, POST")
+		case strings.HasPrefix(c.Request.URL.Path, "/tasks/"):
+			c.Header("Allow", "GET")
+		}
+
+		c.String(
+			http.StatusMethodNotAllowed,
+			"Method not allowed",
+		)
+	})
+
+	// 未匹配到路由 → 404。
+	// 原 ServeMux 下 /tasks/、/tasks/1/abc 会进入单任务
+	// Handler 并返回 400，这里保留该契约。
+	r.NoRoute(func(c *gin.Context) {
+		path := c.Request.URL.Path
+
+		if strings.HasPrefix(path, "/tasks/") {
+			if c.Request.Method == http.MethodGet {
+				c.String(
+					http.StatusBadRequest,
+					"Invalid task ID",
+				)
+				return
+			}
+
+			c.Header("Allow", "GET")
+			c.String(
+				http.StatusMethodNotAllowed,
+				"Method not allowed",
+			)
+			return
+		}
+
+		c.String(http.StatusNotFound, "404 page not found")
+	})
+
+	return r
 }
 
 type createTaskRequest struct {
@@ -44,57 +103,37 @@ type createTaskRequest struct {
 	Description string `json:"description"`
 }
 
-// 路由分发
-func (h *Handler) tasksHandler(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
-	switch r.Method {
-	case http.MethodPost:
-		h.createTaskHandler(w, r)
-
-	case http.MethodGet:
-		h.listTasksHandler(w, r)
-
-	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(
-			w,
-			"Method not allowed",
-			http.StatusMethodNotAllowed,
-		)
-	}
-}
-
 // 创建任务（幂等）
-func (h *Handler) createTaskHandler(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
-	key := r.Header.Get(idempotencyKeyHeader)
+func (h *Handler) createTask(c *gin.Context) {
+	key := c.GetHeader(idempotencyKeyHeader)
 	if err := validateIdempotencyKey(key); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		c.String(http.StatusBadRequest, err.Error())
 		return
 	}
 
 	var req createTaskRequest
 
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+	// Gin 的绑定基于 c.Request，错误信息不回显请求体。
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.String(http.StatusBadRequest, "Invalid JSON")
 		return
 	}
 
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		http.Error(w, "Task name is required", http.StatusBadRequest)
+		c.String(
+			http.StatusBadRequest,
+			"Task name is required",
+		)
 		return
 	}
 
 	// 对规范化后的参数计算指纹，避免 JSON 字段顺序影响结果。
 	requestHash := task.Fingerprint(req.Name, req.Description)
 
+	// 使用标准 context.Context，而不是 *gin.Context。
 	t, created, err := h.store.CreateTaskIdempotent(
-		r.Context(),
+		c.Request.Context(),
 		key,
 		requestHash,
 		req.Name,
@@ -103,10 +142,9 @@ func (h *Handler) createTaskHandler(
 
 	switch {
 	case errors.Is(err, store.ErrIdempotencyConflict):
-		http.Error(
-			w,
-			"Idempotency key reused with different request parameters",
+		c.String(
 			http.StatusUnprocessableEntity,
+			"Idempotency key reused with different request parameters",
 		)
 		return
 
@@ -115,16 +153,18 @@ func (h *Handler) createTaskHandler(
 		errors.Is(err, context.Canceled):
 		// 锁等待超时、死锁或请求取消：不能误报成功
 		log.Printf("Create task not committed: %v", err)
-		http.Error(
-			w,
-			"Temporary database failure, please retry",
+		c.String(
 			http.StatusServiceUnavailable,
+			"Temporary database failure, please retry",
 		)
 		return
 
 	case err != nil:
 		log.Printf("Create task failed: %v", err)
-		http.Error(w, "Database error", http.StatusInternalServerError)
+		c.String(
+			http.StatusInternalServerError,
+			"Database error",
+		)
 		return
 	}
 
@@ -133,12 +173,12 @@ func (h *Handler) createTaskHandler(
 		log.Printf(
 			"Task %d reused via Idempotency-Key", t.ID,
 		)
-		writeJSON(w, http.StatusOK, t)
+		c.JSON(http.StatusOK, t)
 		return
 	}
 
 	log.Printf("Task %d created with outbox event", t.ID)
-	writeJSON(w, http.StatusCreated, t)
+	c.JSON(http.StatusCreated, t)
 }
 
 // validateIdempotencyKey 要求非空、长度受限、字符集安全。
@@ -176,71 +216,53 @@ func validateIdempotencyKey(key string) error {
 }
 
 // 查询任务列表
-func (h *Handler) listTasksHandler(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
-	tasks, err := h.store.ListTasks(r.Context(), 100)
+func (h *Handler) listTasks(c *gin.Context) {
+	tasks, err := h.store.ListTasks(
+		c.Request.Context(), 100,
+	)
 	if err != nil {
 		log.Println("Query failed:", err)
-		http.Error(w, "Database error", http.StatusInternalServerError)
+		c.String(
+			http.StatusInternalServerError,
+			"Database error",
+		)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, tasks)
+	c.JSON(http.StatusOK, tasks)
 }
 
 // 查询单个任务
-func (h *Handler) getTaskHandler(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
-	// 1. 只允许 GET
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	// 2. 从 URL 中提取任务 ID
-	idStr := strings.TrimPrefix(r.URL.Path, "/tasks/")
-
-	// 防止 /tasks/ 或 /tasks/1/abc 这样的非法路径
-	if idStr == "" || strings.Contains(idStr, "/") {
-		http.Error(w, "Invalid task ID", http.StatusBadRequest)
-		return
-	}
-
-	taskID, err := strconv.ParseInt(idStr, 10, 64)
+func (h *Handler) getTask(c *gin.Context) {
+	// 1. 解析并校验任务 ID
+	taskID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || taskID <= 0 {
-		http.Error(w, "Invalid task ID", http.StatusBadRequest)
+		c.String(
+			http.StatusBadRequest,
+			"Invalid task ID",
+		)
 		return
 	}
 
-	// 3. 查询数据库
-	t, err := h.store.GetTask(r.Context(), taskID)
+	// 2. 查询数据库
+	t, err := h.store.GetTask(
+		c.Request.Context(), taskID,
+	)
 
 	if errors.Is(err, store.ErrNotFound) {
-		http.Error(w, "Task not found", http.StatusNotFound)
+		c.String(http.StatusNotFound, "Task not found")
 		return
 	}
 
 	if err != nil {
 		log.Printf("Get task failed: %v", err)
-		http.Error(w, "Database error", http.StatusInternalServerError)
+		c.String(
+			http.StatusInternalServerError,
+			"Database error",
+		)
 		return
 	}
 
-	// 4. 返回 JSON
-	writeJSON(w, http.StatusOK, t)
-}
-
-// 返回 JSON
-func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-
-	if err := json.NewEncoder(w).Encode(data); err != nil {
-		log.Println("JSON encode failed:", err)
-	}
+	// 3. 返回 JSON
+	c.JSON(http.StatusOK, t)
 }
