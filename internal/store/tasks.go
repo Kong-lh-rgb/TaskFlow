@@ -11,10 +11,13 @@ import (
 
 // ClaimTask 在事务中认领任务。
 // taskID > 0 时只认领指定任务，否则轮询下一个可执行任务。
+// owner 会写入 lease_owner，仅用于观测/排查；
+// 并发正确性仍由 status + attempt + lease_expires_at 保证。
 // 返回 (nil, nil) 表示当前没有可认领的任务。
 func (s *Store) ClaimTask(
 	ctx context.Context,
 	taskID int64,
+	owner string,
 ) (*task.Task, error) {
 
 	claimCtx, cancel := context.WithTimeout(
@@ -82,11 +85,12 @@ func (s *Store) ClaimTask(
 		SET status = 'running',
 		    attempt = ?,
 		    next_run_at = NULL,
+		    lease_owner = ?,
 		    lease_expires_at =
 		        DATE_ADD(NOW(6), INTERVAL ? SECOND)
 		WHERE id = ?
 		  AND status = 'pending'
-	`, t.Attempt, task.LeaseSeconds, t.ID)
+	`, t.Attempt, owner, task.LeaseSeconds, t.ID)
 
 	if err != nil {
 		return nil, err
@@ -99,11 +103,13 @@ func (s *Store) ClaimTask(
 	return t, nil
 }
 
-// RenewLease 延续任务租约。返回 false 表示租约已丢失。
+// RenewLease 延续任务租约。返回 false 表示租约已丢失
+// （任务版本变化、持有者变化或租约已过期）。
 func (s *Store) RenewLease(
 	ctx context.Context,
 	taskID int64,
 	attempt int,
+	owner string,
 ) (bool, error) {
 
 	queryCtx, cancel := context.WithTimeout(
@@ -118,8 +124,9 @@ func (s *Store) RenewLease(
 		WHERE id = ?
 		  AND status = 'running'
 		  AND attempt = ?
+		  AND lease_owner = ?
 		  AND lease_expires_at > NOW(6)
-	`, task.LeaseSeconds, taskID, attempt)
+	`, task.LeaseSeconds, taskID, attempt, owner)
 
 	if err != nil {
 		return false, err
@@ -151,6 +158,7 @@ func (s *Store) MarkCompleted(
 		UPDATE tasks
 		SET status = 'completed',
 		    result = ?,
+		    lease_owner = NULL,
 		    lease_expires_at = NULL,
 		    next_run_at = NULL
 		WHERE id = ?
@@ -187,6 +195,7 @@ func (s *Store) MarkFailedPermanently(
 	result, err := s.db.ExecContext(queryCtx, `
 		UPDATE tasks
 		SET status = 'failed',
+		    lease_owner = NULL,
 		    lease_expires_at = NULL,
 		    next_run_at = NULL
 		WHERE id = ?
@@ -224,6 +233,7 @@ func (s *Store) ScheduleRetry(
 	result, err := s.db.ExecContext(queryCtx, `
 		UPDATE tasks
 		SET status = 'pending',
+		    lease_owner = NULL,
 		    lease_expires_at = NULL,
 		    next_run_at =
 		        DATE_ADD(NOW(6), INTERVAL ? SECOND)

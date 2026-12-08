@@ -69,7 +69,7 @@ func TestBusinessIdempotencyCrashAfterCommitBeforeMarkCompleted(
 	// ==============================
 	// Worker A：认领 + 业务提交
 	// ==============================
-	claimed, err := env.store.ClaimTask(ctx, taskID)
+	claimed, err := env.store.ClaimTask(ctx, taskID, "test/w1")
 	if err != nil {
 		t.Fatalf("认领任务失败: %v", err)
 	}

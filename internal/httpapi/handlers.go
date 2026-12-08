@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	taskmetrics "taskflow/internal/metrics"
 	"taskflow/internal/store"
 	"taskflow/internal/task"
 )
@@ -25,12 +26,29 @@ const (
 
 // Handler 持有 HTTP 层依赖。
 type Handler struct {
-	store *store.Store
+	store   *store.Store
+	metrics *taskmetrics.Metrics
+}
+
+// Option 用于按需注入 HTTP 层依赖。
+type Option func(*Handler)
+
+// WithMetrics 启用 HTTP 指标采集中间件。
+func WithMetrics(m *taskmetrics.Metrics) Option {
+	return func(h *Handler) {
+		h.metrics = m
+	}
 }
 
 // New 创建 HTTP Handler。
-func New(st *store.Store) *Handler {
-	return &Handler{store: st}
+func New(st *store.Store, opts ...Option) *Handler {
+	h := &Handler{store: st}
+
+	for _, opt := range opts {
+		opt(h)
+	}
+
+	return h
 }
 
 // Routes 返回注册好路由与中间件的 http.Handler。
@@ -44,7 +62,14 @@ func (h *Handler) Routes() http.Handler {
 
 	// Logger 只记录方法、路径、状态码、耗时等元数据，
 	// 不记录请求体或请求头，避免泄漏 Idempotency-Key 等内容。
-	r.Use(gin.Logger(), gin.Recovery())
+	r.Use(gin.Logger())
+
+	// metrics 放在 Recovery 之前：panic 时先记 500 再交给 Recovery。
+	if h.metrics != nil {
+		r.Use(h.metricsMiddleware())
+	}
+
+	r.Use(gin.Recovery())
 
 	// 保留原 ServeMux 行为：不做尾斜杠重定向。
 	r.RedirectTrailingSlash = false
@@ -96,6 +121,44 @@ func (h *Handler) Routes() http.Handler {
 	})
 
 	return r
+}
+
+// metricsMiddleware 记录 method / Gin 路由模板 / status。
+// 不使用原始 URL，避免 task_id 等高基数 label。
+func (h *Handler) metricsMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		defer func() {
+			status := strconv.Itoa(c.Writer.Status())
+
+			if r := recover(); r != nil {
+				// 记 500 后继续向上抛，由 Recovery 生成响应。
+				h.metrics.ObserveHTTPRequest(
+					c.Request.Method,
+					routeLabel(c),
+					strconv.Itoa(
+						http.StatusInternalServerError,
+					),
+				)
+				panic(r)
+			}
+
+			h.metrics.ObserveHTTPRequest(
+				c.Request.Method,
+				routeLabel(c),
+				status,
+			)
+		}()
+
+		c.Next()
+	}
+}
+
+func routeLabel(c *gin.Context) string {
+	if route := c.FullPath(); route != "" {
+		return route
+	}
+
+	return taskmetrics.HTTPRouteUnmatched
 }
 
 type createTaskRequest struct {

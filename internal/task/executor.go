@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 )
 
 // executeTask 负责执行实际业务。
@@ -37,6 +38,28 @@ func executeTask(
 		}
 
 		return strconv.Itoa(count), nil
+
+	case "sleep":
+		// 无副作用的模拟耗时任务，用于故障接管实验。
+		// description 为秒数，范围限制避免测试拖太久。
+		seconds, err := strconv.Atoi(description)
+		if err != nil || seconds < 1 || seconds > 300 {
+			return "", fmt.Errorf(
+				"sleep seconds must be between 1 and 300",
+			)
+		}
+
+		timer := time.NewTimer(
+			time.Duration(seconds) * time.Second,
+		)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-timer.C:
+			return fmt.Sprintf("slept %ds", seconds), nil
+		}
 
 	default:
 		return "", fmt.Errorf("unknown task type: %s", name)

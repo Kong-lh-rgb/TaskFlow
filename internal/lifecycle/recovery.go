@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"taskflow/internal/metrics"
 	"taskflow/internal/store"
 )
 
@@ -13,6 +14,7 @@ import (
 func StartRecovery(
 	ctx context.Context,
 	st *store.Store,
+	m *metrics.Metrics,
 	wg *sync.WaitGroup,
 ) {
 	wg.Add(1)
@@ -27,7 +29,7 @@ func StartRecovery(
 
 		// 启动时立即检查一次，
 		// 恢复上次进程退出后遗留的过期任务。
-		recoverExpiredTasks(ctx, st)
+		recoverExpiredTasks(ctx, st, m)
 
 		for {
 			select {
@@ -35,19 +37,30 @@ func StartRecovery(
 				return
 
 			case <-ticker.C:
-				recoverExpiredTasks(ctx, st)
+				recoverExpiredTasks(ctx, st, m)
 			}
 		}
 	}()
 }
 
-func recoverExpiredTasks(ctx context.Context, st *store.Store) {
+func recoverExpiredTasks(
+	ctx context.Context,
+	st *store.Store,
+	m *metrics.Metrics,
+) {
 	failed, retried, err := st.RecoverExpired(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("Recovery failed: %v", err)
 		}
-		return
+		m.Recovery("error", 1)
+	}
+
+	if failed > 0 {
+		m.Recovery("failed_permanently", int(failed))
+	}
+	if retried > 0 {
+		m.Recovery("retry_scheduled", int(retried))
 	}
 
 	if failed > 0 || retried > 0 {

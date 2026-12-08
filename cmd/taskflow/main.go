@@ -16,6 +16,7 @@ import (
 	"taskflow/internal/config"
 	"taskflow/internal/httpapi"
 	"taskflow/internal/lifecycle"
+	"taskflow/internal/metrics"
 	"taskflow/internal/mq"
 	"taskflow/internal/store"
 	"taskflow/internal/task"
@@ -29,6 +30,11 @@ type app struct {
 
 	// HTTP（api / all）
 	server *http.Server
+
+	// Prometheus /metrics（所有角色）
+	metrics       *metrics.Metrics
+	metricsAddr   string
+	metricsServer *http.Server
 
 	// MySQL 轮询 Worker（worker / all）
 	workerCtx     context.Context
@@ -94,6 +100,7 @@ func main() {
 	// 2. 按角色装配并启动组件
 	a := newApp(r, cfg, st, instanceID)
 	a.logReady()
+	a.startMetrics()
 
 	// 3. 捕获退出信号
 	sigCtx, stopSignal := signal.NotifyContext(
@@ -138,11 +145,20 @@ func newApp(
 	st *store.Store,
 	instanceID string,
 ) *app {
-	a := &app{role: r, instanceID: instanceID}
+	m := metrics.New()
+
+	a := &app{
+		role:        r,
+		instanceID:  instanceID,
+		metrics:     m,
+		metricsAddr: cfg.MetricsAddr,
+	}
 
 	// api / all：HTTP 接口
 	if r.startsHTTP() {
-		handler := httpapi.New(st)
+		handler := httpapi.New(
+			st, httpapi.WithMetrics(m),
+		)
 
 		a.server = &http.Server{
 			Addr:              ":" + cfg.Port,
@@ -154,6 +170,8 @@ func newApp(
 	// worker / all：轮询 Worker 与 Consumer 共享同一个 Service
 	if r.startsPollingWorkers() || r.startsConsumers() {
 		svc := task.NewServiceWithBusiness(st, st)
+		svc.SetInstanceID(instanceID)
+		svc.SetMetrics(m)
 
 		if r.startsPollingWorkers() {
 			a.workerCtx, a.cancelWorkers = context.WithCancel(
@@ -196,7 +214,7 @@ func newApp(
 		)
 
 		lifecycle.StartRecovery(
-			a.recoveryCtx, st, &a.recoveryWG,
+			a.recoveryCtx, st, m, &a.recoveryWG,
 		)
 	}
 
@@ -252,6 +270,35 @@ func (a *app) startHTTP() <-chan error {
 	return serverErr
 }
 
+// startMetrics 启动独立的 Prometheus /metrics 服务。
+// 端口冲突时只记录错误，不影响任务执行。
+func (a *app) startMetrics() {
+	if a.metrics == nil {
+		return
+	}
+
+	a.metricsServer = &http.Server{
+		Addr:              a.metricsAddr,
+		Handler:           a.metrics.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		log.Printf(
+			"Metrics server listening: role=%s instance=%s addr=%s",
+			a.role, a.instanceID, a.metricsAddr,
+		)
+
+		err := a.metricsServer.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf(
+				"Metrics server failed: role=%s instance=%s error=%v",
+				a.role, a.instanceID, err,
+			)
+		}
+	}()
+}
+
 // shutdown 按依赖倒序停止组件。
 // 返回时所有使用数据库的 goroutine 都已退出，
 // 调用方随后才执行 db.Close()。
@@ -298,6 +345,20 @@ func (a *app) shutdown() {
 
 		log.Printf(
 			"Outbox Publisher stopped: role=%s instance=%s",
+			a.role, a.instanceID,
+		)
+	}
+
+	// 5. 最后停止 Metrics Server
+	if a.metricsServer != nil {
+		ctx, cancel := context.WithTimeout(
+			context.Background(), 3*time.Second,
+		)
+		_ = a.metricsServer.Shutdown(ctx)
+		cancel()
+
+		log.Printf(
+			"Metrics server stopped: role=%s instance=%s",
 			a.role, a.instanceID,
 		)
 	}

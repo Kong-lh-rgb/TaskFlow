@@ -20,6 +20,7 @@ func (s *Store) RecoverExpired(
 	result, err := s.db.ExecContext(queryCtx, `
 		UPDATE tasks
 		SET status = 'failed',
+		    lease_owner = NULL,
 		    lease_expires_at = NULL,
 		    next_run_at = NULL
 		WHERE status = 'running'
@@ -43,6 +44,7 @@ func (s *Store) RecoverExpired(
 	result, err = s.db.ExecContext(queryCtx, `
 		UPDATE tasks
 		SET status = 'pending',
+		    lease_owner = NULL,
 		    lease_expires_at = NULL,
 		    next_run_at = DATE_ADD(
 		        NOW(6),

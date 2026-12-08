@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	taskmetrics "taskflow/internal/metrics"
 )
 
 const (
@@ -25,14 +27,21 @@ const (
 type Repository interface {
 	// ClaimTask 在事务中认领任务。
 	// taskID > 0 时只认领指定任务，否则认领下一个可执行任务。
+	// owner 写入 lease_owner，仅用于观测；
+	// 并发正确性由 status + attempt + lease 保证。
 	// 返回 (nil, nil) 表示当前没有可认领的任务。
-	ClaimTask(ctx context.Context, taskID int64) (*Task, error)
+	ClaimTask(
+		ctx context.Context,
+		taskID int64,
+		owner string,
+	) (*Task, error)
 
 	// RenewLease 续租。返回 false 表示租约已丢失。
 	RenewLease(
 		ctx context.Context,
 		taskID int64,
 		attempt int,
+		owner string,
 	) (bool, error)
 
 	// MarkCompleted 持久化执行结果。
@@ -67,6 +76,12 @@ type Service struct {
 	repo   Repository
 	points PointExecutor
 
+	// instanceID 标识当前进程实例，认领时写入 lease_owner。
+	instanceID string
+
+	// metrics 可为 nil；所有更新都是 nil-safe，不影响任务执行。
+	metrics *taskmetrics.Metrics
+
 	// postExecutionHook 仅用于可靠性测试注入故障，
 	// 例如模拟 Worker 在业务提交后、任务完成落库前崩溃。
 	// 生产环境必须保持 nil。
@@ -87,6 +102,28 @@ func NewServiceWithBusiness(
 	return &Service{repo: repo, points: points}
 }
 
+// SetInstanceID 设置实例标识，认领时写入 lease_owner。
+// 必须在启动 Worker / Consumer 之前调用。
+func (s *Service) SetInstanceID(id string) {
+	s.instanceID = id
+}
+
+// SetMetrics 设置指标采集器。
+// 必须在启动 Worker / Consumer 之前调用；nil 表示不采集。
+func (s *Service) SetMetrics(m *taskmetrics.Metrics) {
+	s.metrics = m
+}
+
+// workerOwner 生成 lease_owner：<instance>/w<workerID>。
+func (s *Service) workerOwner(workerID int) string {
+	instance := s.instanceID
+	if instance == "" {
+		instance = "worker"
+	}
+
+	return fmt.Sprintf("%s/w%d", instance, workerID)
+}
+
 // SetPostExecutionHook 设置“业务执行成功、任务完成落库之前”的钩子。
 // 仅供故障注入测试使用，默认不启用；生产代码不要调用。
 func (s *Service) SetPostExecutionHook(
@@ -100,7 +137,7 @@ func (s *Service) ProcessNext(
 	ctx context.Context,
 	workerID int,
 ) error {
-	t, err := s.repo.ClaimTask(ctx, 0)
+	t, err := s.repo.ClaimTask(ctx, 0, s.workerOwner(workerID))
 	if err != nil {
 		return err
 	}
@@ -120,7 +157,9 @@ func (s *Service) ProcessByID(
 	workerID int,
 	taskID int64,
 ) (Outcome, error) {
-	t, err := s.repo.ClaimTask(ctx, taskID)
+	t, err := s.repo.ClaimTask(
+		ctx, taskID, s.workerOwner(workerID),
+	)
 	if err != nil {
 		return OutcomeUnknown, err
 	}
@@ -142,11 +181,17 @@ func (s *Service) runClaimed(
 	taskID := t.ID
 	attempt := t.Attempt
 	maxAttempts := t.MaxAttempts
+	owner := s.workerOwner(workerID)
+	taskType := taskmetrics.NormalizeTaskType(t.Name)
 
 	log.Printf(
 		"Worker %d claimed task=%d attempt=%d/%d",
 		workerID, taskID, attempt, maxAttempts,
 	)
+
+	// 进程内正在执行的任务数；不等于 MySQL 全局 running 数。
+	s.metrics.TaskStarted()
+	defer s.metrics.TaskFinished()
 
 	// ==============================
 	// 1. 启动真正的业务 Executor
@@ -163,7 +208,13 @@ func (s *Service) runClaimed(
 	resultCh := make(chan executionResult, 1)
 
 	go func() {
+		// 只统计 Executor 实际执行时间，不包含排队/认领等待。
+		started := time.Now()
 		value, err := s.executeClaimed(execCtx, t)
+		s.metrics.ObserveTaskDuration(
+			taskType, time.Since(started),
+		)
+
 		resultCh <- executionResult{
 			value: value,
 			err:   err,
@@ -184,7 +235,9 @@ func (s *Service) runClaimed(
 			return OutcomeCancelled, ctx.Err()
 
 		case <-heartbeat.C:
-			ok, err := s.repo.RenewLease(ctx, taskID, attempt)
+			ok, err := s.repo.RenewLease(
+				ctx, taskID, attempt, owner,
+			)
 			if err != nil {
 				return OutcomeUnknown, fmt.Errorf(
 					"task %d heartbeat failed: %w",
@@ -196,6 +249,9 @@ func (s *Service) runClaimed(
 				log.Printf(
 					"Worker %d lost lease: task=%d attempt=%d",
 					workerID, taskID, attempt,
+				)
+				s.metrics.TaskCompleted(
+					taskType, "lease_lost",
 				)
 				return OutcomeLeaseLost, nil
 			}
@@ -213,7 +269,8 @@ func (s *Service) runClaimed(
 				)
 
 				return s.markFailed(
-					ctx, taskID, attempt, maxAttempts, workerID,
+					ctx, taskID, attempt, maxAttempts,
+					workerID, taskType,
 				)
 			}
 
@@ -224,7 +281,8 @@ func (s *Service) runClaimed(
 			}
 
 			return s.markCompleted(
-				ctx, taskID, attempt, workerID, execution.value,
+				ctx, taskID, attempt, workerID,
+				taskType, execution.value,
 			)
 		}
 	}
@@ -236,6 +294,7 @@ func (s *Service) markCompleted(
 	taskID int64,
 	attempt int,
 	workerID int,
+	taskType string,
 	value string,
 ) (Outcome, error) {
 
@@ -245,12 +304,15 @@ func (s *Service) markCompleted(
 	}
 
 	if !ok {
+		// 迟到结果被 CAS 拒绝，不计入完成数，避免重复计数。
 		log.Printf(
 			"Worker %d stale completion: task=%d attempt=%d",
 			workerID, taskID, attempt,
 		)
 		return OutcomeCompleted, nil
 	}
+
+	s.metrics.TaskCompleted(taskType, "success")
 
 	log.Printf(
 		"Worker %d completed task=%d result=%s",
@@ -267,6 +329,7 @@ func (s *Service) markFailed(
 	attempt int,
 	maxAttempts int,
 	workerID int,
+	taskType string,
 ) (Outcome, error) {
 
 	// 达到最大次数：永久失败
@@ -285,6 +348,10 @@ func (s *Service) markFailed(
 			)
 			return OutcomeFailed, nil
 		}
+
+		s.metrics.TaskCompleted(
+			taskType, "failed_permanently",
+		)
 
 		log.Printf(
 			"Worker %d task=%d FAILED permanently",
@@ -311,6 +378,9 @@ func (s *Service) markFailed(
 		)
 		return OutcomeRetryScheduled, nil
 	}
+
+	s.metrics.TaskCompleted(taskType, "retry_scheduled")
+	s.metrics.TaskRetry(taskType)
 
 	log.Printf(
 		"Worker %d task=%d failed attempt=%d; retry in %ds",

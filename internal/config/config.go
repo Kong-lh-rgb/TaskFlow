@@ -11,9 +11,10 @@ import (
 
 // Config 是进程启动所需的全部配置。
 type Config struct {
-	DSN     string
-	Port    string
-	AMQPURL string
+	DSN         string
+	Port        string
+	AMQPURL     string
+	MetricsAddr string
 }
 
 // Load 读取 .env（如果存在）和环境变量。
@@ -24,9 +25,10 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		DSN:     os.Getenv("TASKFLOW_DSN"),
-		Port:    os.Getenv("TASKFLOW_PORT"),
-		AMQPURL: os.Getenv("TASKFLOW_AMQP_URL"),
+		DSN:         os.Getenv("TASKFLOW_DSN"),
+		Port:        os.Getenv("TASKFLOW_PORT"),
+		AMQPURL:     os.Getenv("TASKFLOW_AMQP_URL"),
+		MetricsAddr: os.Getenv("TASKFLOW_METRICS_ADDR"),
 	}
 
 	if cfg.DSN == "" {
@@ -35,6 +37,10 @@ func Load() (Config, error) {
 
 	if cfg.Port == "" {
 		cfg.Port = "8080"
+	}
+
+	if cfg.MetricsAddr == "" {
+		cfg.MetricsAddr = ":9090"
 	}
 
 	return cfg, nil
