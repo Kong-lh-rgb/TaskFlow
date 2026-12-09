@@ -1,0 +1,26 @@
+# Fast Mock-only Execution Node image for integration tests.
+# The real GPT Researcher image is deploy/research-node/Dockerfile.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir \
+        'grpcio==1.86.0' \
+        'protobuf==7.36.2'
+
+COPY scripts/mock_research_runner.py /app/scripts/mock_research_runner.py
+COPY deploy/research-node /app/research-node
+
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin app \
+    && mkdir -p /reports /var/lib/research-node/state \
+    && chown -R app:app /app /reports /var/lib/research-node
+
+USER app
+
+EXPOSE 50051
+
+CMD ["python", "/app/research-node/server.py"]

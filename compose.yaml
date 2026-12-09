@@ -80,12 +80,74 @@ services:
     environment:
       <<: *app-env
       TASKFLOW_AMQP_URL: "amqp://${RABBITMQ_DEFAULT_USER:-taskflow}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}@rabbitmq:5672/"
+      # V2 remote deep-research. The Python node is a separate image/service.
+      TASKFLOW_REMOTE_RESEARCH: "1"
+      TASKFLOW_RESEARCH_NODE_ADDR: "research-node:50051"
+      TASKFLOW_RESEARCH_NODE_ID: "node-1"
+      TASKFLOW_REMOTE_REPORTS_DIR: "/reports"
+      TASKFLOW_REMOTE_RPC_TIMEOUT: "10s"
+      TASKFLOW_REMOTE_POLL_INTERVAL: "2s"
+      TASKFLOW_REMOTE_JOB_TIMEOUT: "10m"
+      TASKFLOW_REMOTE_CANCEL_TIMEOUT: "5s"
+    volumes:
+      # Shared with research-node; result paths are relative to this root.
+      - deep-research-reports:/reports
     # 不发布端口；通过 --scale worker=N 横向扩容
     depends_on:
       mysql:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      research-node:
+        condition: service_healthy
+
+  research-node:
+    build:
+      context: .
+      dockerfile: deploy/research-node/Dockerfile
+      args:
+        HTTP_PROXY: "${RESEARCH_BUILD_HTTP_PROXY:-}"
+        HTTPS_PROXY: "${RESEARCH_BUILD_HTTPS_PROXY:-}"
+        NO_PROXY: "${RESEARCH_BUILD_NO_PROXY:-}"
+    image: taskflow-research-node:local
+    restart: unless-stopped
+    # API keys/base URL/models come from the verified GPT Researcher .env.
+    # The .env is injected at runtime; it is excluded from the image context.
+    env_file:
+      - ../gpt-researcher/.env
+    environment:
+      RESEARCH_NODE_LISTEN: "0.0.0.0:50051"
+      RESEARCH_REPORT_DIR: "/reports"
+      RESEARCH_STATE_DIR: "/var/lib/research-node/state"
+      RESEARCH_RUNNER_PATH: "/app/scripts/research_runner.py"
+      RESEARCH_MOCK_RUNNER_PATH: "/app/scripts/mock_research_runner.py"
+      AGENT_MODE: "gpt"
+      RETRIEVER: "pubmed_central"
+      MAX_SEARCH_RESULTS_PER_QUERY: "2"
+      ALLOW_PRIVATE_URLS: "false"
+      MAX_CONCURRENT: "2"
+      MAX_QUEUED: "8"
+      JOB_TIMEOUT_SECONDS: "900"
+      CANCEL_GRACE_SECONDS: "5"
+      GRPC_MAX_WORKERS: "32"
+    volumes:
+      - deep-research-reports:/reports
+      - research-node-state:/var/lib/research-node/state
+    # Local debugging only; the Go worker uses the Compose service name.
+    ports:
+      - "127.0.0.1:50051:50051"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; s=socket.create_connection(('127.0.0.1',50051),2); s.close()"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks:
+      - taskflow
 
   scheduler:
     <<: *app
@@ -141,3 +203,5 @@ volumes:
   rabbitmq-data:
   prometheus-data:
   grafana-data:
+  deep-research-reports:
+  research-node-state:

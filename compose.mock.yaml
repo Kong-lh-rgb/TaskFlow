@@ -1,0 +1,19 @@
+# Test-only override: run the Python Execution Node with the deterministic
+# Mock Agent (no DeepSeek/PMC API calls).
+#
+#   docker compose -f compose.yaml -f compose.mock.yaml up -d research-node worker
+#
+# Use MOCK_MODE=attempt1_slow + MOCK_SLOW_SECONDS for takeover/cancel tests,
+# and MAX_CONCURRENT/MAX_QUEUED to exercise capacity feedback.
+services:
+  research-node:
+    build:
+      context: .
+      dockerfile: deploy/research-node/Dockerfile.mock
+    image: taskflow-research-node:mock
+    environment:
+      AGENT_MODE: "mock"
+      MOCK_MODE: "${MOCK_MODE:-success}"
+      MOCK_SLOW_SECONDS: "${MOCK_SLOW_SECONDS:-30}"
+      MAX_CONCURRENT: "${MAX_CONCURRENT:-2}"
+      MAX_QUEUED: "${MAX_QUEUED:-4}"
