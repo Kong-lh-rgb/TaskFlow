@@ -25,3 +25,10 @@ coverage.html
 .idea/
 .vscode/
 .DS_Store
+
+# deep-research 报告与产物（保留在本地）
+/data/
+
+# Python 本地缓存
+__pycache__/
+*.pyc

@@ -207,6 +207,123 @@ TASKFLOW_METRICS_ADDR=127.0.0.1:9191 go run ./cmd/taskflow -role=worker
 - Counter 是进程内指标，进程重启会重置；查询请使用 `rate` / `increase`。
 - RabbitMQ 队列积压需要 exporter，属于下一阶段，Dashboard 中未伪造该指标。
 
+## Worker 轮询与退避
+
+每个 Worker 进程仍有 10 个 poller；本次只改变认领节奏，不改变执行并发数：
+
+- **有任务**：立即连续认领，不再等固定 500ms tick。
+- **无任务**：从 `TASKFLOW_WORKER_IDLE_MIN` 开始指数退避，封顶
+  `TASKFLOW_WORKER_IDLE_MAX`。
+- **数据库错误**：从 `TASKFLOW_WORKER_ERROR_MIN` 开始指数退避，封顶
+  `TASKFLOW_WORKER_ERROR_MAX`，避免故障期间忙循环。
+- 每个 poller 独立退避；shutdown 时等待循环立即响应 `stop`，不再等完最长退避。
+
+默认值：
+
+```dotenv
+TASKFLOW_WORKER_IDLE_MIN=100ms
+TASKFLOW_WORKER_IDLE_MAX=1s
+TASKFLOW_WORKER_ERROR_MIN=200ms
+TASKFLOW_WORKER_ERROR_MAX=5s
+```
+
+以上变量均可选；不设置时使用默认值。RabbitMQ Consumer、Lease、Heartbeat、
+Recovery、Outbox Publisher 和幂等语义未改变。
+
+## Deep Research V1（宿主机 Python Runner）
+
+TaskFlow Worker 可以执行 `deep-research` 任务：Go 通过
+`exec.CommandContext` 启动独立 Python 进程，Python 只调用 GPT Researcher
+公共 SDK，不复制上游 Agent。V1 仅在宿主机运行，不改动现有 Go Alpine 镜像。
+
+创建任务时 `description` 必须是 JSON：
+
+```json
+{"query":"Large language models in biomedical literature reviews","report_type":"research_report"}
+```
+
+宿主机配置（`.env` 或环境变量；四个路径都配置才启用）：
+
+```dotenv
+TASKFLOW_RESEARCH_PYTHON=/path/to/gpt-researcher/.venv/bin/python
+TASKFLOW_RESEARCH_RUNNER=/path/to/TaskFlow/scripts/research_runner.py
+TASKFLOW_RESEARCH_WORKDIR=/path/to/gpt-researcher
+TASKFLOW_RESEARCH_REPORTS_DIR=/path/to/TaskFlow/data/deep-research-reports
+TASKFLOW_RESEARCH_TIMEOUT=10m
+TASKFLOW_RESEARCH_GRACE=5s
+```
+
+- Runner 复用 GPT Researcher 仓库的 `.env`（DeepSeek 配置），并固定使用
+  已验证的 `pubmed_central` 检索器、`MAX_SEARCH_RESULTS_PER_QUERY=2`；
+  不启用 `ALLOW_PRIVATE_URLS`。
+- 报告写入 attempt 专属路径：`task-<id>-attempt-<attempt>.md`，
+  先写同目录临时文件再原子替换；完整 Markdown 不进入 stdout/MySQL。
+- MySQL `result` 保存紧凑 JSON：`report_path`、`bytes`、`sha256`、
+  `duration_ms`、`source_count`。
+- Runner 通过 JSONL 向 stdout 输出 started/stage/research_event/completed/error；
+  Go 解析并校验完成事件、普通文件和 SHA-256。
+- 超时/取消时向 Python 进程组发送 SIGTERM，宽限期后 SIGKILL；仅重试数据库
+  状态更新，不重新执行 Executor。
+- 测试用 Mock Runner：
+
+```bash
+MOCK_MODE=success python3 scripts/mock_research_runner.py < job.json
+```
+
+启动宿主机 API（与 Compose 的 8081 隔离）：
+
+```bash
+TASKFLOW_PORT=18081 go run ./cmd/taskflow -role=api
+```
+
+V1 不支持 Compose/Alpine Worker 内直接运行 Python；独立 Runner Docker 镜像
+属于后续评估项。
+
+## Deep Research V2（gRPC 远程执行）
+
+V1 的本地 Python Runner 保留；V2 增加远程 Python Execution Node。
+Go Worker 通过 gRPC 调用独立 Node，Node 用独立的 Python 镜像运行 GPT
+Researcher。Go Alpine Worker 不安装 Python。
+
+- 协议：`proto/research_node.proto`（SubmitJob/GetJob/CancelJob）。
+- 每个 TaskFlow task 在 MySQL `remote_executions` 中有一条稳定绑定：
+  `execution_id`、`node_id`、`query_hash`、状态与产物元数据。
+- **execution_id 不随 Go Worker 的 attempt 改变**。Worker 失去租约后，
+  新 attempt 先读取绑定并 GetJob；远端任务继续运行，不会重复提交。
+- SubmitJob 以 execution_id 幂等；同 ID 不同 query/report_type 返回冲突。
+- Node 状态落盘（state volume），进程重启时 queued/running 任务标记 failed，
+  **不假装断点续跑**；已完成/失败/取消状态保留。
+- Node 有界并发（`MAX_CONCURRENT`/`MAX_QUEUED`），容量满时返回
+  `RESOURCE_EXHAUSTED`。
+- 报告写入共享 volume，Node 返回相对路径；Go 校验文件、大小、SHA-256，
+  再走现有 Fencing/CAS 完成落库。
+- Go Worker 的 Lease/Heartbeat 与远端执行生命周期解耦；Worker 退出或被杀时
+  不取消远端任务，由其他 Worker 接管。
+- 本地/Compose 配置示例：
+
+```dotenv
+TASKFLOW_REMOTE_RESEARCH=1
+TASKFLOW_RESEARCH_NODE_ADDR=research-node:50051
+TASKFLOW_RESEARCH_NODE_ID=node-1
+TASKFLOW_REMOTE_REPORTS_DIR=/reports
+TASKFLOW_REMOTE_RPC_TIMEOUT=10s
+TASKFLOW_REMOTE_POLL_INTERVAL=2s
+TASKFLOW_REMOTE_JOB_TIMEOUT=10m
+TASKFLOW_REMOTE_CANCEL_TIMEOUT=5s
+```
+
+Compose 新增 `research-node` 服务、`deep-research-reports` 共享卷和
+`research-node-state` 状态卷；不映射 Docker socket，API Key 通过
+`env_file: ../gpt-researcher/.env` 在运行时注入。Node 镜像见
+`deploy/research-node/Dockerfile`。
+
+Mock Agent 测试：
+
+```bash
+# Compose override 示例：AGENT_MODE=mock、MOCK_MODE=success
+docker compose -f compose.yaml -f compose.mock.yaml up -d research-node
+```
+
 ## 性能基准（第一轮）
 
 完整报告与原始数据保存在本地的
