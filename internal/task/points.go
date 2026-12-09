@@ -26,10 +26,26 @@ func (s *Service) executeClaimed(
 	t *Task,
 ) (string, error) {
 
-	if t.Name != "add-points" {
+	switch t.Name {
+	case "deep-research":
+		if s.remoteResearch != nil {
+			return s.remoteResearch.Execute(ctx, t)
+		}
+		return s.executeDeepResearch(ctx, t)
+
+	case "add-points":
+		return s.executeAddPoints(ctx, t)
+
+	default:
+		// prime-count / sleep 保持原有执行语义。
 		return executeTask(ctx, t.Name, t.Description)
 	}
+}
 
+func (s *Service) executeAddPoints(
+	ctx context.Context,
+	t *Task,
+) (string, error) {
 	if s.points == nil {
 		return "", fmt.Errorf("add-points executor is not configured")
 	}

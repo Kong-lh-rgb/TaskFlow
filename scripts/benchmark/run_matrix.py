@@ -1018,7 +1018,7 @@ def main() -> None:
             )
 
     if args.phase in ("all", "matrix"):
-        for workers in (1, 2, 5):
+        for workers in (1, 2, 3, 5):
             runs.append(
                 dict(
                     name=f"matrix-prime-{workers}w-200rps",
@@ -1029,7 +1029,7 @@ def main() -> None:
                     rate=200.0,
                 )
             )
-        for workers in (1, 2, 5):
+        for workers in (1, 2, 3, 5):
             runs.append(
                 dict(
                     name=f"matrix-sleep-{workers}w-50rps",

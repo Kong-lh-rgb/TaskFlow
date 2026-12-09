@@ -24,9 +24,10 @@ const (
 // knownTaskTypes 是允许出现在 metrics label 中的任务类型。
 // 新增 Executor 时同步更新这里。
 var knownTaskTypes = map[string]struct{}{
-	"prime-count": {},
-	"add-points":  {},
-	"sleep":       {},
+	"prime-count":   {},
+	"add-points":    {},
+	"sleep":         {},
+	"deep-research": {},
 }
 
 // NormalizeTaskType 把任务名收敛到有限集合。

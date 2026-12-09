@@ -18,6 +18,7 @@ import (
 	"taskflow/internal/lifecycle"
 	"taskflow/internal/metrics"
 	"taskflow/internal/mq"
+	"taskflow/internal/research"
 	"taskflow/internal/store"
 	"taskflow/internal/task"
 )
@@ -97,8 +98,28 @@ func main() {
 		r, instanceID,
 	)
 
-	// 2. 按角色装配并启动组件
-	a := newApp(r, cfg, st, instanceID)
+	// 2. 远程 deep-research：在 Worker 启动前建立 client，失败则启动失败。
+	var remoteResearch task.ResearchExecutor
+	if cfg.RemoteResearch &&
+		(r.startsPollingWorkers() || r.startsConsumers()) {
+		executor, err := research.NewRemoteExecutor(st, research.Config{
+			NodeAddr:      cfg.ResearchNodeAddr,
+			NodeID:        cfg.ResearchNodeID,
+			ReportsDir:    cfg.RemoteReportsDir,
+			RPCTimeout:    cfg.RemoteRPCTimeout,
+			PollInterval:  cfg.RemotePollInterval,
+			JobTimeout:    cfg.RemoteJobTimeout,
+			CancelTimeout: cfg.RemoteCancelTimeout,
+		})
+		if err != nil {
+			log.Fatal("remote research init failed: ", err)
+		}
+		defer executor.Close()
+		remoteResearch = executor
+	}
+
+	// 3. 按角色装配并启动组件
+	a := newApp(r, cfg, st, instanceID, remoteResearch)
 	a.logReady()
 	a.startMetrics()
 
@@ -144,6 +165,7 @@ func newApp(
 	cfg config.Config,
 	st *store.Store,
 	instanceID string,
+	remoteResearch task.ResearchExecutor,
 ) *app {
 	m := metrics.New()
 
@@ -173,6 +195,19 @@ func newApp(
 		svc.SetInstanceID(instanceID)
 		svc.SetMetrics(m)
 
+		if remoteResearch != nil {
+			svc.SetRemoteResearchExecutor(remoteResearch)
+		} else if cfg.ResearchPython != "" {
+			svc.SetDeepResearch(task.DeepResearchConfig{
+				PythonPath:  cfg.ResearchPython,
+				RunnerPath:  cfg.ResearchRunner,
+				WorkDir:     cfg.ResearchWorkdir,
+				ReportsDir:  cfg.ResearchReportsDir,
+				Timeout:     cfg.ResearchTimeout,
+				GracePeriod: cfg.ResearchGrace,
+			})
+		}
+
 		if r.startsPollingWorkers() {
 			a.workerCtx, a.cancelWorkers = context.WithCancel(
 				context.Background(),
@@ -187,6 +222,12 @@ func newApp(
 				a.stopWorkers,
 				svc,
 				lifecycle.DefaultWorkerCount,
+				lifecycle.PollConfig{
+					IdleMin:  cfg.WorkerIdleMin,
+					IdleMax:  cfg.WorkerIdleMax,
+					ErrorMin: cfg.WorkerErrorMin,
+					ErrorMax: cfg.WorkerErrorMax,
+				},
 				&a.workerWG,
 			)
 		}

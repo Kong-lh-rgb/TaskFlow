@@ -433,7 +433,7 @@ func TestConcurrentClaimNoDuplicate(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			_ = svc.ProcessNext(context.Background(), id)
+			_, _ = svc.ProcessNext(context.Background(), id)
 		}(i)
 	}
 

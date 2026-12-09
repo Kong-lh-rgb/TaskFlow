@@ -1,0 +1,69 @@
+syntax = "proto3";
+
+package taskflow.research.v1;
+
+option go_package = "taskflow/internal/research/pb;researchpb";
+
+// JobStatus is the durable state kept by the Python Execution Node.
+enum JobStatus {
+  JOB_STATUS_UNKNOWN = 0;
+  JOB_STATUS_QUEUED = 1;
+  JOB_STATUS_RUNNING = 2;
+  JOB_STATUS_COMPLETED = 3;
+  JOB_STATUS_FAILED = 4;
+  JOB_STATUS_CANCELED = 5;
+}
+
+message SubmitJobRequest {
+  // Stable logical remote execution ID. It must not change when a Go
+  // Worker's monitoring lease expires and the task is re-claimed.
+  string execution_id = 1;
+  int64 task_id = 2;
+  string query = 3;
+  string report_type = 4;
+}
+
+message SubmitJobResponse {
+  string execution_id = 1;
+  JobStatus status = 2;
+  string message = 3;
+}
+
+message GetJobRequest {
+  string execution_id = 1;
+}
+
+message GetJobResponse {
+  string execution_id = 1;
+  int64 task_id = 2;
+  JobStatus status = 3;
+  // Report path is relative to the shared report root.
+  string report_path = 4;
+  string report_sha256 = 5;
+  int64 report_bytes = 6;
+  string error = 7;
+  string stage = 8;
+  int64 created_at_unix_ms = 9;
+  int64 updated_at_unix_ms = 10;
+}
+
+message CancelJobRequest {
+  string execution_id = 1;
+  string reason = 2;
+}
+
+message CancelJobResponse {
+  string execution_id = 1;
+  JobStatus status = 2;
+  string message = 3;
+}
+
+service ResearchNode {
+  // SubmitJob is idempotent for the same execution_id + parameters.
+  // The same ID with different parameters returns ALREADY_EXISTS.
+  rpc SubmitJob(SubmitJobRequest) returns (SubmitJobResponse);
+
+  rpc GetJob(GetJobRequest) returns (GetJobResponse);
+
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+}

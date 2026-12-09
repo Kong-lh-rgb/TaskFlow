@@ -76,6 +76,12 @@ type Service struct {
 	repo   Repository
 	points PointExecutor
 
+	// deepResearch 为 nil 表示未启用；只影响 deep-research 任务。
+	deepResearch *DeepResearchConfig
+
+	// remoteResearch 非 nil 时优先于本地 deep-research 执行器。
+	remoteResearch ResearchExecutor
+
 	// instanceID 标识当前进程实例，认领时写入 lease_owner。
 	instanceID string
 
@@ -124,6 +130,18 @@ func (s *Service) workerOwner(workerID int) string {
 	return fmt.Sprintf("%s/w%d", instance, workerID)
 }
 
+// ResearchExecutor 是 deep-research 的执行抽象。
+// 本地 Python Runner 与远程 gRPC Node 都实现该接口。
+type ResearchExecutor interface {
+	Execute(ctx context.Context, t *Task) (string, error)
+}
+
+// SetRemoteResearchExecutor 注入远程 deep-research 执行器。
+// 非 nil 时优先于本地 Python Runner；必须在启动 Worker 前调用。
+func (s *Service) SetRemoteResearchExecutor(executor ResearchExecutor) {
+	s.remoteResearch = executor
+}
+
 // SetPostExecutionHook 设置“业务执行成功、任务完成落库之前”的钩子。
 // 仅供故障注入测试使用，默认不启用；生产代码不要调用。
 func (s *Service) SetPostExecutionHook(
@@ -133,20 +151,23 @@ func (s *Service) SetPostExecutionHook(
 }
 
 // ProcessNext 领取并执行下一个可执行任务（MySQL 轮询兜底）。
+//
+// claimed=false 表示当前没有可认领的任务；claimed=true 表示已认领到一个任务，
+// 即使执行/落库返回错误。Worker 依赖该返回值决定“立即再领”还是“空闲退避”。
 func (s *Service) ProcessNext(
 	ctx context.Context,
 	workerID int,
-) error {
+) (claimed bool, err error) {
 	t, err := s.repo.ClaimTask(ctx, 0, s.workerOwner(workerID))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if t == nil {
-		return nil
+		return false, nil
 	}
 
 	_, err = s.runClaimed(ctx, workerID, t)
-	return err
+	return true, err
 }
 
 // ProcessByID 按 RabbitMQ 消息中的 task_id 认领并执行指定任务。
