@@ -4,6 +4,7 @@
 .env.*
 !.env.example
 bench-results
+frontend
 data
 !data/.keep
 __pycache__

@@ -32,3 +32,8 @@ coverage.html
 # Python 本地缓存
 __pycache__/
 *.pyc
+
+# frontend
+/frontend/node_modules/
+/frontend/dist/
+/frontend/*.tsbuildinfo

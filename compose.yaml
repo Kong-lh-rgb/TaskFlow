@@ -66,6 +66,10 @@ services:
       <<: *app-env
       TASKFLOW_PORT: "8081"
       TASKFLOW_AMQP_URL: "amqp://${RABBITMQ_DEFAULT_USER:-taskflow}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}@rabbitmq:5672/"
+      TASKFLOW_REPORT_DIR: "/reports"
+      TASKFLOW_PROMETHEUS_URL: "http://prometheus:9090"
+    volumes:
+      - deep-research-reports:/reports:ro
     ports:
       - "8081:8081"
     depends_on:
@@ -122,7 +126,12 @@ services:
       RESEARCH_RUNNER_PATH: "/app/scripts/research_runner.py"
       RESEARCH_MOCK_RUNNER_PATH: "/app/scripts/mock_research_runner.py"
       AGENT_MODE: "gpt"
-      RETRIEVER: "pubmed_central"
+      # Web research for general topics plus PubMed Central full text for
+      # biomedical queries. The runner reads TASKFLOW_RESEARCH_RETRIEVER.
+      TASKFLOW_RESEARCH_RETRIEVER: "${TASKFLOW_RESEARCH_RETRIEVER:-tavily,pubmed_central}"
+      RETRIEVER: "${TASKFLOW_RESEARCH_RETRIEVER:-tavily,pubmed_central}"
+      # Keep the secret in .env, never in the image or the repo.
+      TAVILY_API_KEY: "${TAVILY_API_KEY:-}"
       MAX_SEARCH_RESULTS_PER_QUERY: "2"
       ALLOW_PRIVATE_URLS: "false"
       MAX_CONCURRENT: "2"

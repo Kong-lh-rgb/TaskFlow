@@ -253,9 +253,13 @@ TASKFLOW_RESEARCH_TIMEOUT=10m
 TASKFLOW_RESEARCH_GRACE=5s
 ```
 
-- Runner 复用 GPT Researcher 仓库的 `.env`（DeepSeek 配置），并固定使用
-  已验证的 `pubmed_central` 检索器、`MAX_SEARCH_RESULTS_PER_QUERY=2`；
-  不启用 `ALLOW_PRIVATE_URLS`。
+- Runner 复用 GPT Researcher 仓库的 `.env`（DeepSeek 配置）。检索器由
+  `TASKFLOW_RESEARCH_RETRIEVER` 配置，默认 `tavily,pubmed_central`：
+  Tavily 负责通用 Web 主题，PubMed Central 保留生物医学全文检索；
+  `MAX_SEARCH_RESULTS_PER_QUERY=2`，不启用 `ALLOW_PRIVATE_URLS`。
+- Tavily Key 只通过运行时环境变量 `TAVILY_API_KEY` 注入（Compose 从 `.env`
+  读取），不写入镜像。Tavily 返回已抽取正文，Runner 走预取内容通道，
+  节点不会因本机 DNS 解析结果而绕过 SSRF 校验。
 - 报告写入 attempt 专属路径：`task-<id>-attempt-<attempt>.md`，
   先写同目录临时文件再原子替换；完整 Markdown 不进入 stdout/MySQL。
 - MySQL `result` 保存紧凑 JSON：`report_path`、`bytes`、`sha256`、
@@ -323,6 +327,40 @@ Mock Agent 测试：
 # Compose override 示例：AGENT_MODE=mock、MOCK_MODE=success
 docker compose -f compose.yaml -f compose.mock.yaml up -d research-node
 ```
+
+## Web Dashboard（React + TypeScript + Vite）
+
+`frontend/` 是 TaskFlow 的研究控制台：创建 Deep Research 任务、查看任务状态与耗时、
+查看 execution_id / Worker / Node / Attempt、阅读 Markdown 报告，以及查看任务指标和
+系统状态。前端不生成或伪造数据，全部来自真实 API / Prometheus。
+
+```bash
+cd frontend
+npm install
+npm run dev      # http://127.0.0.1:5173
+```
+
+Vite 将 `/api` 代理到 `http://127.0.0.1:8081`（Compose 的 api 服务）。生产构建：
+
+```bash
+npm run typecheck
+npm run build
+```
+
+Dashboard 使用的后端补充接口：
+
+| 接口 | 用途 |
+|---|---|
+| `GET /tasks/:id/execution` | task + `remote_executions` 绑定（execution_id、node、remote status、产物） |
+| `GET /tasks/:id/report` | 从共享报告卷读取 Markdown（路径校验、8MB 上限） |
+| `GET /system/summary` | 任务/远程执行计数、节点摘要、running lease owners |
+| `GET /system/metrics` | 代理 Prometheus：targets、active、1h 完成/失败/重试/Recovery、HTTP rate |
+
+API 容器需要挂载报告卷 `deep-research-reports:/reports:ro`，并配置
+`TASKFLOW_REPORT_DIR=/reports`、`TASKFLOW_PROMETHEUS_URL=http://prometheus:9090`
+（compose 已配置）。
+
+UI 与验证截图：`bench-results/frontend/`。
 
 ## 性能基准（第一轮）
 
