@@ -86,6 +86,79 @@ def atomic_write_report(path: Path, report: str) -> tuple[int, str]:
     return len(data), digest
 
 
+def enable_tavily_prefetch() -> None:
+    """Use Tavily's extracted page text instead of re-fetching each URL.
+
+    The execution node's network can resolve public hosts to the local
+    benchmark range (198.18.0.0/15). GPT Researcher's scraper then correctly
+    refuses those addresses as SSRF targets, so every Tavily result would be
+    dropped. Tavily has already fetched and extracted the page server-side;
+    feeding that text into the same prefetched-content path keeps local URL
+    safety checks intact and never fetches an untrusted URL from the node.
+    """
+    from gpt_researcher.retrievers.tavily.tavily_search import (
+        TavilySearch,
+        _SITE_OPERATOR_PATTERN,
+    )
+
+    if getattr(TavilySearch, "_taskflow_prefetch", False):
+        return
+
+    def search(self, max_results: int = 10):
+        try:
+            query = self.query
+            include_domains = self.query_domains
+            site_domains = _SITE_OPERATOR_PATTERN.findall(query)
+            if site_domains:
+                query = _SITE_OPERATOR_PATTERN.sub("", query).strip()
+                site_domains = [
+                    domain.strip(",").split("/")[0] for domain in site_domains
+                ]
+                include_domains = list(
+                    dict.fromkeys(site_domains + (include_domains or []))
+                )
+
+            results = self._search(
+                query[:400],
+                search_depth="basic",
+                max_results=max_results,
+                topic=self.topic,
+                include_domains=include_domains,
+                include_raw_content=True,
+            )
+            if not isinstance(results, dict):
+                return []
+
+            sources = results.get("results", [])
+            if not isinstance(sources, list):
+                return []
+
+            # Only rows with extracted text are usable: without raw_content
+            # the caller would try to scrape the URL locally and fail the
+            # same SSRF check this path avoids.
+            search_response = []
+            for obj in sources:
+                if not isinstance(obj, dict):
+                    continue
+                href = obj.get("url")
+                raw_content = obj.get("raw_content")
+                if href and isinstance(raw_content, str) and raw_content.strip():
+                    search_response.append(
+                        {"href": href, "raw_content": raw_content}
+                    )
+            if not search_response:
+                print("Tavily returned no extracted page content")
+            return search_response
+        except Exception as exc:
+            print(f"Tavily prefetch failed: {exc}")
+            return []
+
+    search.requires_scraping = False
+    TavilySearch.search = search
+    TavilySearch.requires_scraping = False
+    TavilySearch._taskflow_prefetch = True
+
+
 def load_job() -> dict:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -157,6 +230,9 @@ async def research(
         raise RuntimeError("OPENAI_API_KEY is not configured")
 
     from gpt_researcher import GPTResearcher
+
+    if "tavily" in os.environ.get("RETRIEVER", ""):
+        enable_tavily_prefetch()
 
     emit(
         "stage",
