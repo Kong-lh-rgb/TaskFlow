@@ -28,6 +28,10 @@ type Config struct {
 	AMQPURL     string
 	MetricsAddr string
 
+	// 前端/Dashboard 使用的报告根目录与 Prometheus 代理地址。
+	ReportDir     string
+	PrometheusURL string
+
 	WorkerIdleMin  time.Duration
 	WorkerIdleMax  time.Duration
 	WorkerErrorMin time.Duration
@@ -61,10 +65,12 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		DSN:         os.Getenv("TASKFLOW_DSN"),
-		Port:        os.Getenv("TASKFLOW_PORT"),
-		AMQPURL:     os.Getenv("TASKFLOW_AMQP_URL"),
-		MetricsAddr: os.Getenv("TASKFLOW_METRICS_ADDR"),
+		DSN:           os.Getenv("TASKFLOW_DSN"),
+		Port:          os.Getenv("TASKFLOW_PORT"),
+		AMQPURL:       os.Getenv("TASKFLOW_AMQP_URL"),
+		MetricsAddr:   os.Getenv("TASKFLOW_METRICS_ADDR"),
+		ReportDir:     os.Getenv("TASKFLOW_REPORT_DIR"),
+		PrometheusURL: os.Getenv("TASKFLOW_PROMETHEUS_URL"),
 	}
 
 	if cfg.DSN == "" {

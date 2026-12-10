@@ -315,7 +315,9 @@ func (s *Store) ListTasks(
 			status,
 			attempt,
 			max_attempts,
-			result
+			result,
+			created_at,
+			lease_owner
 		FROM tasks
 		ORDER BY id DESC
 		LIMIT ?
@@ -330,6 +332,7 @@ func (s *Store) ListTasks(
 	for rows.Next() {
 		var t task.Task
 		var result sql.NullString
+		var leaseOwner sql.NullString
 
 		err := rows.Scan(
 			&t.ID,
@@ -339,6 +342,8 @@ func (s *Store) ListTasks(
 			&t.Attempt,
 			&t.MaxAttempts,
 			&result,
+			&t.CreatedAt,
+			&leaseOwner,
 		)
 		if err != nil {
 			return nil, err
@@ -346,6 +351,9 @@ func (s *Store) ListTasks(
 
 		if result.Valid {
 			t.Result = &result.String
+		}
+		if leaseOwner.Valid {
+			t.LeaseOwner = &leaseOwner.String
 		}
 
 		tasks = append(tasks, t)
@@ -366,6 +374,7 @@ func (s *Store) GetTask(
 
 	var t task.Task
 	var result sql.NullString
+	var leaseOwner sql.NullString
 
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
@@ -375,7 +384,9 @@ func (s *Store) GetTask(
 			status,
 			attempt,
 			max_attempts,
-			result
+			result,
+			created_at,
+			lease_owner
 		FROM tasks
 		WHERE id = ?
 	`, taskID).Scan(
@@ -386,6 +397,8 @@ func (s *Store) GetTask(
 		&t.Attempt,
 		&t.MaxAttempts,
 		&result,
+		&t.CreatedAt,
+		&leaseOwner,
 	)
 
 	if errors.Is(err, sql.ErrNoRows) {
@@ -397,6 +410,9 @@ func (s *Store) GetTask(
 
 	if result.Valid {
 		t.Result = &result.String
+	}
+	if leaseOwner.Valid {
+		t.LeaseOwner = &leaseOwner.String
 	}
 
 	return &t, nil

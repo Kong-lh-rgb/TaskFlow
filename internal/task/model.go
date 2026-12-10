@@ -1,14 +1,18 @@
 package task
 
+import "time"
+
 // Task 是任务的对外视图，同时也是 HTTP 响应结构。
 type Task struct {
-	ID          int64   `json:"id"`
-	Name        string  `json:"name"`
-	Description string  `json:"description"`
-	Status      string  `json:"status"`
-	Attempt     int     `json:"attempt"`
-	MaxAttempts int     `json:"max_attempts"`
-	Result      *string `json:"result"`
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Status      string    `json:"status"`
+	Attempt     int       `json:"attempt"`
+	MaxAttempts int       `json:"max_attempts"`
+	Result      *string   `json:"result"`
+	CreatedAt   time.Time `json:"created_at"`
+	LeaseOwner  *string   `json:"lease_owner,omitempty"`
 }
 
 // Message 是 RabbitMQ 中的任务通知，只承载任务 ID。

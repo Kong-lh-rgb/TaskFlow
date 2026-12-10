@@ -17,18 +17,18 @@ var ErrRemoteExecutionConflict = errors.New(
 
 // RemoteExecution 是 MySQL 中持久化的远端执行绑定。
 type RemoteExecution struct {
-	ExecutionID  string
-	TaskID       int64
-	NodeID       string
-	QueryHash    string
-	ReportType   string
-	Status       string
-	ReportPath   string
-	ReportSHA256 string
-	ReportBytes  int64
-	Error        string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ExecutionID  string    `json:"execution_id"`
+	TaskID       int64     `json:"task_id"`
+	NodeID       string    `json:"node_id"`
+	QueryHash    string    `json:"query_hash"`
+	ReportType   string    `json:"report_type"`
+	Status       string    `json:"status"`
+	ReportPath   string    `json:"report_path,omitempty"`
+	ReportSHA256 string    `json:"report_sha256,omitempty"`
+	ReportBytes  int64     `json:"report_bytes,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // EnsureRemoteExecution 在调用远端之前持久化执行标识与节点绑定。

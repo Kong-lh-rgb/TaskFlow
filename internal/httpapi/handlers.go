@@ -5,12 +5,19 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -26,8 +33,11 @@ const (
 
 // Handler 持有 HTTP 层依赖。
 type Handler struct {
-	store   *store.Store
-	metrics *taskmetrics.Metrics
+	store         *store.Store
+	metrics       *taskmetrics.Metrics
+	reportsDir    string
+	prometheusURL string
+	httpClient    *http.Client
 }
 
 // Option 用于按需注入 HTTP 层依赖。
@@ -40,9 +50,28 @@ func WithMetrics(m *taskmetrics.Metrics) Option {
 	}
 }
 
+// WithReportsDir 设置前端报告接口读取 Markdown 的根目录。
+func WithReportsDir(dir string) Option {
+	return func(h *Handler) {
+		h.reportsDir = dir
+	}
+}
+
+// WithPrometheusURL 设置系统指标代理目标。
+func WithPrometheusURL(url string) Option {
+	return func(h *Handler) {
+		h.prometheusURL = strings.TrimRight(url, "/")
+	}
+}
+
 // New 创建 HTTP Handler。
 func New(st *store.Store, opts ...Option) *Handler {
-	h := &Handler{store: st}
+	h := &Handler{
+		store: st,
+		httpClient: &http.Client{
+			Timeout: 3 * time.Second,
+		},
+	}
 
 	for _, opt := range opts {
 		opt(h)
@@ -78,6 +107,12 @@ func (h *Handler) Routes() http.Handler {
 	r.POST("/tasks", h.createTask)
 	r.GET("/tasks", h.listTasks)
 	r.GET("/tasks/:id", h.getTask)
+	r.GET("/tasks/:id/execution", h.getTaskExecution)
+	r.GET("/tasks/:id/report", h.getTaskReport)
+
+	// Dashboard/system endpoints (read-only).
+	r.GET("/system/summary", h.getSystemSummary)
+	r.GET("/system/metrics", h.getSystemMetrics)
 
 	// 路径存在但方法不支持 → 405，保留 Allow 头。
 	r.NoMethod(func(c *gin.Context) {
@@ -328,4 +363,270 @@ func (h *Handler) getTask(c *gin.Context) {
 
 	// 3. 返回 JSON
 	c.JSON(http.StatusOK, t)
+}
+
+// getTaskExecution returns the task state and its stable remote execution
+// binding (execution_id, node, remote status, report metadata).
+func (h *Handler) getTaskExecution(c *gin.Context) {
+	taskID, ok := parseTaskID(c)
+	if !ok {
+		return
+	}
+
+	view, err := h.store.GetTaskExecution(c.Request.Context(), taskID)
+	if errors.Is(err, store.ErrNotFound) {
+		c.String(http.StatusNotFound, "Task not found")
+		return
+	}
+	if err != nil {
+		log.Printf("Get task execution failed: %v", err)
+		c.String(http.StatusInternalServerError, "Database error")
+		return
+	}
+
+	c.JSON(http.StatusOK, view)
+}
+
+// getTaskReport serves the Markdown artifact referenced by the task result.
+// The result itself stays a small JSON reference in MySQL.
+func (h *Handler) getTaskReport(c *gin.Context) {
+	taskID, ok := parseTaskID(c)
+	if !ok {
+		return
+	}
+
+	if h.reportsDir == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "report storage is not configured on this API instance",
+		})
+		return
+	}
+
+	t, err := h.store.GetTask(c.Request.Context(), taskID)
+	if errors.Is(err, store.ErrNotFound) {
+		c.String(http.StatusNotFound, "Task not found")
+		return
+	}
+	if err != nil {
+		c.String(http.StatusInternalServerError, "Database error")
+		return
+	}
+	if t.Result == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "task has no report yet"})
+		return
+	}
+
+	var artifact struct {
+		ReportPath string `json:"report_path"`
+	}
+	if err := json.Unmarshal([]byte(*t.Result), &artifact); err != nil ||
+		artifact.ReportPath == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "task has no research artifact"})
+		return
+	}
+
+	root, err := filepath.Abs(h.reportsDir)
+	if err != nil {
+		c.String(http.StatusInternalServerError, "Invalid report root")
+		return
+	}
+	root = filepath.Clean(root)
+
+	reportPath := artifact.ReportPath
+	if !filepath.IsAbs(reportPath) {
+		reportPath = filepath.Join(root, reportPath)
+	}
+	reportPath, err = filepath.Abs(reportPath)
+	if err != nil {
+		c.String(http.StatusBadRequest, "Invalid report path")
+		return
+	}
+	reportPath = filepath.Clean(reportPath)
+
+	if reportPath != root &&
+		!strings.HasPrefix(reportPath, root+string(filepath.Separator)) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "report path escapes storage root"})
+		return
+	}
+
+	info, err := os.Lstat(reportPath)
+	if err != nil || !info.Mode().IsRegular() {
+		c.JSON(http.StatusNotFound, gin.H{"error": "report file not found"})
+		return
+	}
+	if info.Size() <= 0 || info.Size() > 8*1024*1024 {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "report file size is invalid"})
+		return
+	}
+
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "cannot read report"})
+		return
+	}
+
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Disposition", "inline; filename=\"report.md\"")
+	c.Data(http.StatusOK, "text/markdown; charset=utf-8", data)
+}
+
+func (h *Handler) getSystemSummary(c *gin.Context) {
+	summary, err := h.store.DashboardSummary(c.Request.Context())
+	if err != nil {
+		log.Printf("Dashboard summary failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
+		return
+	}
+	c.JSON(http.StatusOK, summary)
+}
+
+type systemMetrics struct {
+	Available   bool      `json:"available"`
+	TargetsUp   float64   `json:"targets_up"`
+	ActiveTasks float64   `json:"active_tasks"`
+	Completed1h float64   `json:"completed_1h"`
+	Failed1h    float64   `json:"failed_1h"`
+	Retries1h   float64   `json:"retries_1h"`
+	Recovery1h  float64   `json:"recovery_1h"`
+	HTTPRPS     float64   `json:"http_rps"`
+	CheckedAt   time.Time `json:"checked_at"`
+	Error       string    `json:"error,omitempty"`
+}
+
+func (h *Handler) getSystemMetrics(c *gin.Context) {
+	result := systemMetrics{
+		Available: false,
+		CheckedAt: time.Now().UTC(),
+	}
+
+	if h.prometheusURL == "" {
+		result.Error = "Prometheus is not configured on this API instance"
+		c.JSON(http.StatusOK, result)
+		return
+	}
+
+	queries := map[string]string{
+		"targets_up":   `sum(up{job=~"taskflow-.*"})`,
+		"active_tasks": `sum(taskflow_worker_active_tasks)`,
+		"completed_1h": `sum(increase(taskflow_tasks_completed_total{outcome="success"}[1h]))`,
+		"failed_1h":    `sum(increase(taskflow_tasks_completed_total{outcome="failed_permanently"}[1h]))`,
+		"retries_1h":   `sum(increase(taskflow_task_retries_total[1h]))`,
+		"recovery_1h":  `sum(increase(taskflow_recovery_total[1h]))`,
+		"http_rps":     `sum(rate(taskflow_http_requests_total[5m]))`,
+	}
+
+	type queryResult struct {
+		name  string
+		value float64
+		err   error
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+
+	results := make(chan queryResult, len(queries))
+	var wg sync.WaitGroup
+	for name, query := range queries {
+		wg.Add(1)
+		go func(name, query string) {
+			defer wg.Done()
+			value, err := h.queryPrometheus(ctx, query)
+			results <- queryResult{name: name, value: value, err: err}
+		}(name, query)
+	}
+	wg.Wait()
+	close(results)
+
+	var failures []string
+	success := 0
+	for item := range results {
+		if item.err != nil {
+			failures = append(failures, item.name+": "+item.err.Error())
+			continue
+		}
+		success++
+		switch item.name {
+		case "targets_up":
+			result.TargetsUp = item.value
+		case "active_tasks":
+			result.ActiveTasks = item.value
+		case "completed_1h":
+			result.Completed1h = item.value
+		case "failed_1h":
+			result.Failed1h = item.value
+		case "retries_1h":
+			result.Retries1h = item.value
+		case "recovery_1h":
+			result.Recovery1h = item.value
+		case "http_rps":
+			result.HTTPRPS = item.value
+		}
+	}
+
+	result.Available = success > 0
+	if len(failures) > 0 {
+		result.Error = strings.Join(failures, "; ")
+	}
+
+	c.JSON(http.StatusOK, result)
+}
+
+func (h *Handler) queryPrometheus(
+	ctx context.Context,
+	query string,
+) (float64, error) {
+	endpoint := h.prometheusURL + "/api/v1/query?query=" + url.QueryEscape(query)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+
+	resp, err := h.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("prometheus HTTP %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Status string `json:"status"`
+		Data   struct {
+			Result []struct {
+				Value []json.RawMessage `json:"value"`
+			} `json:"result"`
+		} `json:"data"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return 0, err
+	}
+	if payload.Status != "success" {
+		return 0, fmt.Errorf("%s", payload.Error)
+	}
+	if len(payload.Data.Result) == 0 ||
+		len(payload.Data.Result[0].Value) < 2 {
+		return 0, nil
+	}
+
+	var raw string
+	if err := json.Unmarshal(payload.Data.Result[0].Value[1], &raw); err != nil {
+		return 0, err
+	}
+	return strconv.ParseFloat(raw, 64)
+}
+
+func parseTaskID(c *gin.Context) (int64, bool) {
+	taskID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || taskID <= 0 {
+		c.String(http.StatusBadRequest, "Invalid task ID")
+		return 0, false
+	}
+	return taskID, true
 }

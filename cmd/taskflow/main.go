@@ -179,7 +179,10 @@ func newApp(
 	// api / all：HTTP 接口
 	if r.startsHTTP() {
 		handler := httpapi.New(
-			st, httpapi.WithMetrics(m),
+			st,
+			httpapi.WithMetrics(m),
+			httpapi.WithReportsDir(cfg.ReportDir),
+			httpapi.WithPrometheusURL(cfg.PrometheusURL),
 		)
 
 		a.server = &http.Server{
