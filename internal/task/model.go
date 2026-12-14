@@ -5,6 +5,7 @@ import "time"
 // Task 是任务的对外视图，同时也是 HTTP 响应结构。
 type Task struct {
 	ID          int64     `json:"id"`
+	UserID      int64     `json:"user_id"`
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
 	Status      string    `json:"status"`

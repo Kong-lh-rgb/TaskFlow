@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -31,6 +32,25 @@ type Config struct {
 	// 前端/Dashboard 使用的报告根目录与 Prometheus 代理地址。
 	ReportDir     string
 	PrometheusURL string
+
+	// V3: Redis sessions / rate limiting.
+	RedisAddr         string
+	RedisPassword     string
+	RedisDB           int
+	RedisPoolSize     int
+	RedisDialTimeout  time.Duration
+	RedisReadTimeout  time.Duration
+	RedisWriteTimeout time.Duration
+
+	SessionTTL        time.Duration
+	SessionCookieName string
+	CookieSecure      bool
+	AllowedOrigins    []string
+
+	TaskRateLimitPerMinute         int
+	DeepResearchRateLimitPerMinute int
+	AuthIPRateLimitPerMinute       int
+	AuthEmailRateLimitPerMinute    int
 
 	WorkerIdleMin  time.Duration
 	WorkerIdleMax  time.Duration
@@ -71,6 +91,10 @@ func Load() (Config, error) {
 		MetricsAddr:   os.Getenv("TASKFLOW_METRICS_ADDR"),
 		ReportDir:     os.Getenv("TASKFLOW_REPORT_DIR"),
 		PrometheusURL: os.Getenv("TASKFLOW_PROMETHEUS_URL"),
+
+		RedisAddr:         envOr("TASKFLOW_REDIS_ADDR", "127.0.0.1:6379"),
+		RedisPassword:     os.Getenv("TASKFLOW_REDIS_PASSWORD"),
+		SessionCookieName: envOr("TASKFLOW_COOKIE_NAME", "taskflow_session"),
 	}
 
 	if cfg.DSN == "" {
@@ -86,6 +110,79 @@ func Load() (Config, error) {
 	}
 
 	var err error
+
+	if cfg.RedisDB, err = intEnv("TASKFLOW_REDIS_DB", 0); err != nil {
+		return Config{}, err
+	}
+	if cfg.RedisPoolSize, err = intEnv("TASKFLOW_REDIS_POOL_SIZE", 20); err != nil {
+		return Config{}, err
+	}
+	if cfg.RedisDialTimeout, err = durationEnv(
+		"TASKFLOW_REDIS_DIAL_TIMEOUT", 2*time.Second,
+	); err != nil {
+		return Config{}, err
+	}
+	if cfg.RedisReadTimeout, err = durationEnv(
+		"TASKFLOW_REDIS_READ_TIMEOUT", 2*time.Second,
+	); err != nil {
+		return Config{}, err
+	}
+	if cfg.RedisWriteTimeout, err = durationEnv(
+		"TASKFLOW_REDIS_WRITE_TIMEOUT", 2*time.Second,
+	); err != nil {
+		return Config{}, err
+	}
+	if cfg.SessionTTL, err = durationEnv(
+		"TASKFLOW_SESSION_TTL", 7*24*time.Hour,
+	); err != nil {
+		return Config{}, err
+	}
+	if cfg.CookieSecure, err = boolEnv("TASKFLOW_COOKIE_SECURE", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.TaskRateLimitPerMinute, err = intEnv(
+		"TASKFLOW_RATE_LIMIT_TASKS_PER_MINUTE", 30,
+	); err != nil {
+		return Config{}, err
+	}
+	if cfg.DeepResearchRateLimitPerMinute, err = intEnv(
+		"TASKFLOW_RATE_LIMIT_DEEP_RESEARCH_PER_MINUTE", 5,
+	); err != nil {
+		return Config{}, err
+	}
+	if cfg.AuthIPRateLimitPerMinute, err = intEnv(
+		"TASKFLOW_AUTH_IP_LIMIT_PER_MINUTE", 20,
+	); err != nil {
+		return Config{}, err
+	}
+	if cfg.AuthEmailRateLimitPerMinute, err = intEnv(
+		"TASKFLOW_AUTH_EMAIL_LIMIT_PER_MINUTE", 10,
+	); err != nil {
+		return Config{}, err
+	}
+
+	origins := envOr(
+		"TASKFLOW_ALLOWED_ORIGINS",
+		"http://127.0.0.1:5173,http://localhost:5173",
+	)
+	for _, origin := range strings.Split(origins, ",") {
+		origin = strings.TrimSpace(origin)
+		if origin != "" {
+			cfg.AllowedOrigins = append(cfg.AllowedOrigins, origin)
+		}
+	}
+	if len(cfg.AllowedOrigins) == 0 {
+		return Config{}, errors.New(
+			"TASKFLOW_ALLOWED_ORIGINS must list at least one origin",
+		)
+	}
+
+	if cfg.TaskRateLimitPerMinute <= 0 ||
+		cfg.DeepResearchRateLimitPerMinute <= 0 ||
+		cfg.AuthIPRateLimitPerMinute <= 0 ||
+		cfg.AuthEmailRateLimitPerMinute <= 0 {
+		return Config{}, errors.New("rate limits must be > 0")
+	}
 
 	cfg.WorkerIdleMin, err = durationEnv(
 		"TASKFLOW_WORKER_IDLE_MIN", defaultWorkerIdleMin,
@@ -245,6 +342,27 @@ func durationEnv(name string, fallback time.Duration) (time.Duration, error) {
 	}
 	if value <= 0 {
 		return 0, fmt.Errorf("%s must be > 0", name)
+	}
+
+	return value, nil
+}
+
+func envOr(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func intEnv(name string, fallback int) (int, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback, nil
+	}
+
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
 	}
 
 	return value, nil

@@ -37,6 +37,7 @@ func doHTTPRequest(
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
+	applyTestCookie(req)
 
 	resp, err := testHTTPClient.Do(req)
 	if err != nil {

@@ -102,7 +102,17 @@ export function NewRunProvider({ children }: { children: ReactNode }) {
       navigate(`/tasks/${task.id}`);
     } catch (cause) {
       if (cause instanceof ApiError) {
-        setError(cause.message);
+        if (cause.status === 429) {
+          setError(
+            `Rate limit reached. Try again in ${cause.retryAfter ?? 60}s.`,
+          );
+        } else if (cause.status === 503) {
+          setError(
+            'Deep research creation is paused while the rate limiter is unavailable. Your existing runs continue.',
+          );
+        } else {
+          setError(cause.message);
+        }
       } else {
         setError('Could not reach the TaskFlow API. Check that the API is running.');
       }

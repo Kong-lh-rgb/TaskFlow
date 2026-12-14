@@ -17,7 +17,6 @@ import (
 	"github.com/joho/godotenv"
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"taskflow/internal/httpapi"
 	"taskflow/internal/lifecycle"
 	"taskflow/internal/mq"
 	"taskflow/internal/store"
@@ -41,9 +40,34 @@ func loadDotEnv() {
 }
 
 type testEnv struct {
-	store *store.Store
-	db    *sql.DB
-	url   string
+	store  *store.Store
+	db     *sql.DB
+	url    string
+	userID int64
+}
+
+// ensureTestUser creates one stable ownership row for fixtures. It is not a
+// login account (invalid Argon2 hash); HTTP tests open sessions directly.
+func ensureTestUser(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+
+	const email = "itest-owner@taskflow.invalid"
+	if _, err := db.Exec(`
+		INSERT INTO users (email, password_hash)
+		VALUES (?, '!locked')
+		ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)
+	`, email); err != nil {
+		t.Fatalf("创建测试用户失败: %v", err)
+	}
+
+	var id int64
+	if err := db.QueryRow(
+		"SELECT id FROM users WHERE email = ?", email,
+	).Scan(&id); err != nil {
+		t.Fatalf("查询测试用户失败: %v", err)
+	}
+
+	return id
 }
 
 // newTestEnv 加载 .env，并检查 MySQL / RabbitMQ 是否可用。
@@ -91,7 +115,12 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	conn.Close()
 
-	return &testEnv{store: st, db: db, url: url}
+	return &testEnv{
+		store:  st,
+		db:     db,
+		url:    url,
+		userID: ensureTestUser(t, db),
+	}
 }
 
 // createTaskFixture 创建测试任务，并在测试结束后清理。
@@ -104,9 +133,9 @@ func createTaskFixture(
 	t.Helper()
 
 	result, err := env.db.Exec(`
-		INSERT INTO tasks (name, description, status)
-		VALUES (?, ?, 'pending')
-	`, name, description)
+		INSERT INTO tasks (user_id, name, description, status)
+		VALUES (?, ?, ?, 'pending')
+	`, env.userID, name, description)
 	if err != nil {
 		t.Fatalf("创建测试任务失败: %v", err)
 	}
@@ -278,7 +307,8 @@ func TestOutboxToConsumerEndToEnd(t *testing.T) {
 
 	// 走 HTTP 层同一条路径：任务与 Outbox 事件同事务创建
 	created, err := env.store.CreateTask(
-		context.Background(), "prime-count", fmt.Sprint(primeLimit),
+		context.Background(), env.userID,
+		"prime-count", fmt.Sprint(primeLimit),
 	)
 	if err != nil {
 		t.Fatalf("创建任务失败: %v", err)
@@ -557,15 +587,6 @@ type taskPostResult struct {
 	err    error
 }
 
-func newTestServer(t *testing.T, env *testEnv) *httptest.Server {
-	t.Helper()
-
-	srv := httptest.NewServer(httpapi.New(env.store).Routes())
-	t.Cleanup(srv.Close)
-
-	return srv
-}
-
 // doPostTask 发送 POST /tasks，可在 goroutine 中安全调用。
 func doPostTask(
 	srv *httptest.Server,
@@ -584,6 +605,9 @@ func doPostTask(
 	req.Header.Set("Content-Type", "application/json")
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
+	}
+	if value, ok := testServerCookies.Load(srv.URL); ok {
+		req.Header.Set("Cookie", value.(string))
 	}
 
 	resp, err := testHTTPClient.Do(req)
@@ -931,6 +955,7 @@ func TestIdempotencyRollbackLeavesNoResidue(t *testing.T) {
 
 	_, _, err := env.store.CreateTaskIdempotent(
 		context.Background(),
+		env.userID,
 		longKey,
 		task.Fingerprint(name, description),
 		name,
@@ -1712,9 +1737,9 @@ func TestAddPointsIdempotentWhenWorkerCrashesBeforeCompletion(
 	})
 
 	insert, err := env.db.Exec(`
-		INSERT INTO tasks (name, description, status)
-		VALUES ('add-points', ?, 'pending')
-	`, fmt.Sprintf("%d:%d", accountID, credit))
+		INSERT INTO tasks (user_id, name, description, status)
+		VALUES (?, 'add-points', ?, 'pending')
+	`, env.userID, fmt.Sprintf("%d:%d", accountID, credit))
 	if err != nil {
 		t.Fatalf("创建测试任务失败: %v", err)
 	}

@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   FileClock,
   LayoutGrid,
+  LogOut,
   Plus,
   Server,
 } from 'lucide-react';
@@ -11,26 +12,21 @@ import {
   Link,
   Outlet,
   useLocation,
+  useNavigate,
   useSearchParams,
 } from 'react-router-dom';
 import { getDashboardSummary } from '../api';
+import { useAuth } from '../auth/AuthProvider';
 import type { DashboardSummary } from '../types';
+import { BrandMark } from './BrandMark';
 import { useNewRun } from './NewRunProvider';
 
 type ApiState = 'connecting' | 'online' | 'offline';
 
-function BrandMark() {
-  return (
-    <svg viewBox="0 0 28 28" aria-hidden="true" className="brand-mark">
-      <rect x="2" y="2" width="24" height="24" rx="5" fill="currentColor" />
-      <path d="M8 18.5V9.5h3.2v6h3.4v3H8Z" fill="#0b1719" />
-      <path d="M15.8 9.5h4.2v9h-4.2v-3h1.4v-3h-1.4v-3Z" fill="#0b1719" opacity=".72" />
-    </svg>
-  );
-}
-
 export function Shell() {
   const { open } = useNewRun();
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
@@ -68,6 +64,11 @@ export function Shell() {
   const overviewActive = !isDetail && focus !== 'runs' && focus !== 'system';
   const runsActive = isDetail || (!isDetail && focus === 'runs');
   const systemActive = !isDetail && focus === 'system';
+
+  async function signOut() {
+    await logout();
+    navigate('/login', { replace: true });
+  }
 
   return (
     <div className="shell">
@@ -113,6 +114,24 @@ export function Shell() {
         <div className="sidebar__spacer" />
 
         <div className="sidebar__foot">
+          <div className="sidebar__user">
+            <span className="sidebar__user-mark" aria-hidden="true">
+              {user?.email?.[0]?.toUpperCase() ?? '·'}
+            </span>
+            <span className="sidebar__user-text">
+              <strong title={user?.email}>{user?.email ?? 'Signed in'}</strong>
+              <small>signed in</small>
+            </span>
+            <button
+              type="button"
+              className="sidebar__signout"
+              onClick={signOut}
+              aria-label="Sign out"
+              title="Sign out"
+            >
+              <LogOut size={14} />
+            </button>
+          </div>
           <div className={`api-state api-state--${apiState}`}>
             <span className="status__dot" aria-hidden="true" />
             <span>
@@ -128,8 +147,8 @@ export function Shell() {
           </div>
           <div className="sidebar__meta">
             <Server size={13} />
-            {summary?.nodes.length
-              ? `${summary.nodes.length} execution node${summary.nodes.length === 1 ? '' : 's'}`
+            {summary?.nodes?.length
+              ? `${summary.nodes?.length} execution node${summary.nodes?.length === 1 ? '' : 's'}`
               : 'No execution nodes yet'}
           </div>
         </div>

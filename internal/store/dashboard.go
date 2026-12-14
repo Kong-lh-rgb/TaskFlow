@@ -25,6 +25,7 @@ type DashboardSummary struct {
 
 func (s *Store) DashboardSummary(
 	ctx context.Context,
+	userID int64,
 ) (*DashboardSummary, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -38,12 +39,15 @@ func (s *Store) DashboardSummary(
 			"submitting": 0, "queued": 0, "running": 0,
 			"completed": 0, "failed": 0, "canceled": 0,
 		},
+		Nodes:       make([]NodeSummary, 0),
 		GeneratedAt: time.Now().UTC(),
 	}
 
 	rows, err := s.db.QueryContext(queryCtx, `
-		SELECT status, COUNT(*) FROM tasks GROUP BY status
-	`)
+		SELECT status, COUNT(*) FROM tasks
+		WHERE user_id = ?
+		GROUP BY status
+	`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -63,8 +67,11 @@ func (s *Store) DashboardSummary(
 	rows.Close()
 
 	rows, err = s.db.QueryContext(queryCtx, `
-		SELECT name, COUNT(*) FROM tasks GROUP BY name ORDER BY COUNT(*) DESC
-	`)
+		SELECT name, COUNT(*) FROM tasks
+		WHERE user_id = ?
+		GROUP BY name
+		ORDER BY COUNT(*) DESC
+	`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +91,12 @@ func (s *Store) DashboardSummary(
 	rows.Close()
 
 	rows, err = s.db.QueryContext(queryCtx, `
-		SELECT status, COUNT(*) FROM remote_executions GROUP BY status
-	`)
+		SELECT r.status, COUNT(*)
+		FROM remote_executions r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE t.user_id = ?
+		GROUP BY r.status
+	`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -106,15 +117,17 @@ func (s *Store) DashboardSummary(
 
 	rows, err = s.db.QueryContext(queryCtx, `
 		SELECT
-			node_id,
+			r.node_id,
 			COUNT(*) AS total,
-			SUM(status = 'running') AS running,
-			SUM(status = 'completed') AS completed,
-			SUM(status = 'failed') AS failed
-		FROM remote_executions
-		GROUP BY node_id
-		ORDER BY node_id
-	`)
+			SUM(r.status = 'running') AS running,
+			SUM(r.status = 'completed') AS completed,
+			SUM(r.status = 'failed') AS failed
+		FROM remote_executions r
+		JOIN tasks t ON t.id = r.task_id
+		WHERE t.user_id = ?
+		GROUP BY r.node_id
+		ORDER BY r.node_id
+	`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -142,8 +155,10 @@ func (s *Store) DashboardSummary(
 	if err := s.db.QueryRowContext(queryCtx, `
 		SELECT COUNT(DISTINCT lease_owner)
 		FROM tasks
-		WHERE status = 'running' AND lease_owner IS NOT NULL
-	`).Scan(&summary.RunningLeaseOwners); err != nil {
+		WHERE user_id = ?
+		  AND status = 'running'
+		  AND lease_owner IS NOT NULL
+	`, userID).Scan(&summary.RunningLeaseOwners); err != nil {
 		return nil, err
 	}
 

@@ -32,14 +32,14 @@ func insertRunningTaskForDeadlockTest(
 
 	result, err := env.db.Exec(`
 		INSERT INTO tasks (
-			name, description, status, attempt, max_attempts,
+			user_id, name, description, status, attempt, max_attempts,
 			lease_owner, lease_expires_at
 		)
 		VALUES (
-			?, 'deadlock-test', 'running', ?, ?, 'deadlock-test',
+			?, ?, 'deadlock-test', 'running', ?, ?, 'deadlock-test',
 			DATE_ADD(NOW(6), INTERVAL ? SECOND)
 		)
-	`, name, attempt, maxAttempts, leaseSeconds)
+	`, env.userID, name, attempt, maxAttempts, leaseSeconds)
 	if err != nil {
 		t.Fatalf("insert running task: %v", err)
 	}

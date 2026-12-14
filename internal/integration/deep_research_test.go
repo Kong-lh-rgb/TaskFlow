@@ -53,6 +53,7 @@ func TestDeepResearchRetryStoresArtifactReference(t *testing.T) {
 	})
 	created, err := env.store.CreateTask(
 		context.Background(),
+		env.userID,
 		"deep-research",
 		string(description),
 	)

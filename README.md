@@ -328,6 +328,68 @@ Mock Agent 测试：
 docker compose -f compose.yaml -f compose.mock.yaml up -d research-node
 ```
 
+## V3：用户认证、多用户隔离与 Redis 限流
+
+V3 在现有任务系统上增加账号体系，不修改 Lease / Heartbeat / Fencing /
+Recovery / Outbox / gRPC 远程执行协议。Worker 与 Scheduler 仍只按 task ID
+工作，不依赖浏览器 Session。
+
+### 数据库迁移
+
+- `migrations/006_users_and_task_ownership.sql`：新增 `users`，为 `tasks`
+  增加 `user_id`，为 `idempotency_records` 增加 `user_id`。
+- 历史任务统一归属到不可登录的 `legacy-owner@taskflow.internal`
+  （`password_hash='!locked'`），然后才把 `user_id` 收紧为 NOT NULL。
+  新账号看不到任何历史任务。
+- 幂等唯一键从 `idempotency_key` 改为 `(user_id, idempotency_key)`。
+- 全新 MySQL 数据卷会按文件名顺序自动执行；已有数据卷执行一次：
+
+```bash
+./scripts/apply_v3_migration.sh taskflow-stack-mysql-1
+```
+
+### Session 与 Cookie
+
+- 登录成功生成 256-bit 随机 Session ID，存 Redis `taskflow:session:<id>`，
+  TTL 由 `TASKFLOW_SESSION_TTL` 控制（默认 168h）。
+- Cookie 使用 `HttpOnly`、`SameSite=Lax`、`Path=/`；生产 HTTPS 必须设置
+  `TASKFLOW_COOKIE_SECURE=true`。
+- 写请求额外校验 `Origin`（`TASKFLOW_ALLOWED_ORIGINS`）；无 Origin 的
+  命令行请求不受影响。
+- Redis 只保存 Session/限流计数，任务状态仍以 MySQL 为准。
+
+### 认证接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/auth/register` | 注册并建立 Session（Argon2id，邮箱唯一） |
+| POST | `/auth/login` | 登录；未知邮箱与错误密码返回同一错误 |
+| POST | `/auth/logout` | 删除服务端 Session 并清除 Cookie |
+| GET | `/auth/me` | 返回当前用户（需认证） |
+
+`/tasks`、`/tasks/:id`、`/tasks/:id/execution`、`/tasks/:id/report`、
+`/system/summary`、`/system/metrics` 全部要求认证。任务查询在 SQL 层按
+`user_id` 过滤，跨用户访问统一返回 404。
+
+### 限流
+
+Redis Lua 固定窗口（按自然分钟重置，边界处整窗重置）：
+
+- 普通任务：`TASKFLOW_RATE_LIMIT_TASKS_PER_MINUTE`（默认 30）。
+- Deep Research：`TASKFLOW_RATE_LIMIT_DEEP_RESEARCH_PER_MINUTE`（默认 5）。
+- 登录/注册：按 IP 与邮箱分别限流，默认 20/10 次每分钟。
+- 超出限制返回 `429` + `Retry-After`。
+- 幂等重放先于限流检查：重复提交已成功的 `Idempotency-Key` 不消耗新配额。
+- Redis 不可用时：Deep Research 创建返回 503；普通任务放行（成本有界）；
+  Session 校验失败返回 503，已有任务继续由 MySQL/RabbitMQ 执行。
+
+### 前端
+
+`/login`、`/register` 采用与 Dashboard 相同的字体与色板。`AuthProvider`
+启动时调用 `/auth/me`，未登录跳转登录页；所有请求自动携带同源 Cookie；
+401 或 Session 过期时清理前端状态；429 显示 `Retry-After` 提示；侧栏展示
+当前邮箱与退出入口。任务列表、执行详情和报告只展示当前用户数据。
+
 ## Web Dashboard（React + TypeScript + Vite）
 
 `frontend/` 是 TaskFlow 的研究控制台：创建 Deep Research 任务、查看任务状态与耗时、

@@ -2,7 +2,6 @@ package integration
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"taskflow/internal/httpapi"
@@ -14,32 +13,20 @@ func TestHTTPMetricsUseRouteTemplate(t *testing.T) {
 	env := newTestEnv(t)
 
 	m := metrics.New()
-	srv := httptest.NewServer(
-		httpapi.New(
-			env.store,
-			httpapi.WithMetrics(m),
-		).Routes(),
-	)
-	t.Cleanup(srv.Close)
+	srv := newTestServer(t, env, httpapi.WithMetrics(m))
 
 	// 200
-	resp, err := testHTTPClient.Get(srv.URL + "/tasks")
-	if err != nil {
-		t.Fatalf("GET /tasks 失败: %v", err)
+	status, _, raw := doHTTPRequest(t, http.MethodGet, srv.URL+"/tasks", "", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET /tasks 期望 200，实际 %d: %s", status, raw)
 	}
-	resp.Body.Close()
 
 	// 404（单任务路由存在，但记录不在这条 URL 上）
-	resp, err = testHTTPClient.Get(
-		srv.URL + "/tasks/9223372036854775807",
+	status, _, raw = doHTTPRequest(
+		t, http.MethodGet, srv.URL+"/tasks/9223372036854775807", "", "",
 	)
-	if err != nil {
-		t.Fatalf("GET /tasks/:id 失败: %v", err)
-	}
-	resp.Body.Close()
-
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("期望 404，实际 %d", resp.StatusCode)
+	if status != http.StatusNotFound {
+		t.Fatalf("期望 404，实际 %d: %s", status, raw)
 	}
 
 	families, err := m.Registry().Gather()

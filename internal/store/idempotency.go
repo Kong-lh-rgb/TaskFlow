@@ -35,6 +35,7 @@ const createTaskTimeout = 10 * time.Second
 // 此时 task 是原任务，不会创建新的任务或 Outbox 事件。
 func (s *Store) CreateTaskIdempotent(
 	ctx context.Context,
+	userID int64,
 	key string,
 	requestHash string,
 	name string,
@@ -51,20 +52,20 @@ func (s *Store) CreateTaskIdempotent(
 	defer tx.Rollback()
 
 	taskID, err := insertTaskAndOutbox(
-		opCtx, tx, name, description,
+		opCtx, tx, userID, name, description,
 	)
 	if err != nil {
 		return task.Task{}, false, wrapRetryable(err)
 	}
 
-	// 唯一索引是并发正确性的唯一保证：
+	// 唯一索引 (user_id, idempotency_key) 是并发正确性的唯一保证：
 	// 冲突时 MySQL 会等待另一事务提交或回滚，
 	// 因此不需要（也不能）先 SELECT 再 INSERT。
 	_, err = tx.ExecContext(opCtx, `
 		INSERT INTO idempotency_records
-			(idempotency_key, request_hash, task_id)
-		VALUES (?, ?, ?)
-	`, key, requestHash, taskID)
+			(user_id, idempotency_key, request_hash, task_id)
+		VALUES (?, ?, ?, ?)
+	`, userID, key, requestHash, taskID)
 
 	if err != nil {
 		if !isDuplicateIdempotencyKey(err) {
@@ -77,7 +78,7 @@ func (s *Store) CreateTaskIdempotent(
 			return task.Task{}, false, rbErr
 		}
 
-		return s.resolveIdempotent(opCtx, key, requestHash)
+		return s.resolveIdempotent(opCtx, userID, key, requestHash)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -86,16 +87,58 @@ func (s *Store) CreateTaskIdempotent(
 
 	return task.Task{
 		ID:          taskID,
+		UserID:      userID,
 		Name:        name,
 		Description: description,
 		Status:      "pending",
 	}, true, nil
 }
 
+// FindIdempotentTask is the pre-flight lookup used before consuming a rate
+// limit slot. It lets a replay return the original task without charging the
+// user again. The unique index still arbitrates concurrent first submissions.
+func (s *Store) FindIdempotentTask(
+	ctx context.Context,
+	userID int64,
+	key string,
+	requestHash string,
+) (*task.Task, bool, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	var storedHash string
+	var taskID int64
+
+	err := s.db.QueryRowContext(queryCtx, `
+		SELECT request_hash, task_id
+		FROM idempotency_records
+		WHERE user_id = ? AND idempotency_key = ?
+	`, userID, key).Scan(&storedHash, &taskID)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, wrapRetryable(err)
+	}
+
+	if storedHash != requestHash {
+		return nil, false, ErrIdempotencyConflict
+	}
+
+	t, err := s.GetTask(queryCtx, taskID)
+	if err != nil {
+		return nil, false, err
+	}
+
+	return t, true, nil
+}
+
 // resolveIdempotent 在事务回滚后读取已提交的幂等记录：
 // Hash 相同返回原任务；不同则返回 ErrIdempotencyConflict。
 func (s *Store) resolveIdempotent(
 	ctx context.Context,
+	userID int64,
 	key string,
 	requestHash string,
 ) (task.Task, bool, error) {
@@ -106,8 +149,8 @@ func (s *Store) resolveIdempotent(
 	err := s.db.QueryRowContext(ctx, `
 		SELECT request_hash, task_id
 		FROM idempotency_records
-		WHERE idempotency_key = ?
-	`, key).Scan(&storedHash, &taskID)
+		WHERE user_id = ? AND idempotency_key = ?
+	`, userID, key).Scan(&storedHash, &taskID)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		// 唯一约束冲突后记录却不可见，属于异常状态。
@@ -139,14 +182,15 @@ func (s *Store) resolveIdempotent(
 func insertTaskAndOutbox(
 	ctx context.Context,
 	tx *sql.Tx,
+	userID int64,
 	name string,
 	description string,
 ) (int64, error) {
 
 	result, err := tx.ExecContext(ctx, `
-		INSERT INTO tasks (name, description, status)
-		VALUES (?, ?, 'pending')
-	`, name, description)
+		INSERT INTO tasks (user_id, name, description, status)
+		VALUES (?, ?, ?, 'pending')
+	`, userID, name, description)
 	if err != nil {
 		return 0, err
 	}
@@ -179,6 +223,7 @@ func isDuplicateIdempotencyKey(err error) bool {
 	// 这里同时接受表名和唯一索引名，避免版本差异。
 	msg := strings.ToLower(mysqlErr.Message)
 	return strings.Contains(msg, "idempotency_records") ||
+		strings.Contains(msg, "uk_idempotency_user_key") ||
 		strings.Contains(msg, "uk_idempotency_key")
 }
 

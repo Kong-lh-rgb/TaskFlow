@@ -444,7 +444,7 @@ export function Overview() {
 
           <div className="rail-section">
             <div className="rail-label">Execution nodes</div>
-            {summary?.nodes.length ? (
+            {summary?.nodes?.length ? (
               <ul className="node-list">
                 {summary.nodes.map((node) => (
                   <li key={node.node_id}>

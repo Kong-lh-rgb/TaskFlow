@@ -21,6 +21,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"taskflow/internal/auth"
 	taskmetrics "taskflow/internal/metrics"
 	"taskflow/internal/store"
 	"taskflow/internal/task"
@@ -31,6 +32,22 @@ const (
 	maxIdempotencyKeyLen = 128
 )
 
+// AuthConfig wires authentication, session cookies and rate limits into the
+// HTTP layer. The zero value fails closed: protected routes return 503.
+type AuthConfig struct {
+	Service        *auth.Service
+	Limiter        auth.Limiter
+	CookieName     string
+	CookieSecure   bool
+	SessionTTL     time.Duration
+	AllowedOrigins []string
+
+	TaskRateLimitPerMinute         int
+	DeepResearchRateLimitPerMinute int
+	AuthIPRateLimitPerMinute       int
+	AuthEmailRateLimitPerMinute    int
+}
+
 // Handler 持有 HTTP 层依赖。
 type Handler struct {
 	store         *store.Store
@@ -38,6 +55,7 @@ type Handler struct {
 	reportsDir    string
 	prometheusURL string
 	httpClient    *http.Client
+	authCfg       AuthConfig
 }
 
 // Option 用于按需注入 HTTP 层依赖。
@@ -61,6 +79,19 @@ func WithReportsDir(dir string) Option {
 func WithPrometheusURL(url string) Option {
 	return func(h *Handler) {
 		h.prometheusURL = strings.TrimRight(url, "/")
+	}
+}
+
+// WithAuth enables the V3 authentication, session and rate-limit layer.
+func WithAuth(cfg AuthConfig) Option {
+	return func(h *Handler) {
+		if cfg.CookieName == "" {
+			cfg.CookieName = auth.DefaultSessionCookieName
+		}
+		if cfg.SessionTTL <= 0 {
+			cfg.SessionTTL = 7 * 24 * time.Hour
+		}
+		h.authCfg = cfg
 	}
 }
 
@@ -100,19 +131,34 @@ func (h *Handler) Routes() http.Handler {
 
 	r.Use(gin.Recovery())
 
+	// Cookie-authenticated writes require a trusted Origin when a browser
+	// supplies one. SameSite=Lax is the first line; this is the second.
+	r.Use(h.verifyOrigin)
+
 	// 保留原 ServeMux 行为：不做尾斜杠重定向。
 	r.RedirectTrailingSlash = false
 	r.HandleMethodNotAllowed = true
 
-	r.POST("/tasks", h.createTask)
-	r.GET("/tasks", h.listTasks)
-	r.GET("/tasks/:id", h.getTask)
-	r.GET("/tasks/:id/execution", h.getTaskExecution)
-	r.GET("/tasks/:id/report", h.getTaskReport)
+	// Public auth endpoints. Logout is idempotent without a session.
+	r.POST("/auth/register", h.register)
+	r.POST("/auth/login", h.login)
+	r.POST("/auth/logout", h.logout)
 
-	// Dashboard/system endpoints (read-only).
-	r.GET("/system/summary", h.getSystemSummary)
-	r.GET("/system/metrics", h.getSystemMetrics)
+	// Everything else requires a live server-side session. The middleware
+	// fails closed (503) if auth was not configured for this process.
+	protected := r.Group("/")
+	protected.Use(h.requireAuth)
+
+	protected.GET("/auth/me", h.me)
+	protected.POST("/tasks", h.createTask)
+	protected.GET("/tasks", h.listTasks)
+	protected.GET("/tasks/:id", h.getTask)
+	protected.GET("/tasks/:id/execution", h.getTaskExecution)
+	protected.GET("/tasks/:id/report", h.getTaskReport)
+
+	// Dashboard/system endpoints (read-only, authenticated).
+	protected.GET("/system/summary", h.getSystemSummary)
+	protected.GET("/system/metrics", h.getSystemMetrics)
 
 	// 路径存在但方法不支持 → 405，保留 Allow 头。
 	r.NoMethod(func(c *gin.Context) {
@@ -226,12 +272,45 @@ func (h *Handler) createTask(c *gin.Context) {
 		return
 	}
 
+	user := currentUser(c)
+	if user == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
 	// 对规范化后的参数计算指纹，避免 JSON 字段顺序影响结果。
 	requestHash := task.Fingerprint(req.Name, req.Description)
+
+	// A replayed key returns the original task before consuming a new rate
+	// limit slot. The unique index still handles concurrent first submits.
+	existing, found, err := h.store.FindIdempotentTask(
+		c.Request.Context(), user.ID, key, requestHash,
+	)
+	if err != nil {
+		if errors.Is(err, store.ErrIdempotencyConflict) {
+			c.String(
+				http.StatusUnprocessableEntity,
+				"Idempotency key reused with different request parameters",
+			)
+			return
+		}
+		log.Printf("Idempotency preflight failed: %v", err)
+		c.String(http.StatusInternalServerError, "Database error")
+		return
+	}
+	if found {
+		c.JSON(http.StatusOK, existing)
+		return
+	}
+
+	if !h.checkTaskRateLimit(c, user.ID, req.Name) {
+		return
+	}
 
 	// 使用标准 context.Context，而不是 *gin.Context。
 	t, created, err := h.store.CreateTaskIdempotent(
 		c.Request.Context(),
+		user.ID,
 		key,
 		requestHash,
 		req.Name,
@@ -315,8 +394,14 @@ func validateIdempotencyKey(key string) error {
 
 // 查询任务列表
 func (h *Handler) listTasks(c *gin.Context) {
+	user := currentUser(c)
+	if user == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
 	tasks, err := h.store.ListTasks(
-		c.Request.Context(), 100,
+		c.Request.Context(), user.ID, 100,
 	)
 	if err != nil {
 		log.Println("Query failed:", err)
@@ -342,9 +427,15 @@ func (h *Handler) getTask(c *gin.Context) {
 		return
 	}
 
-	// 2. 查询数据库
-	t, err := h.store.GetTask(
-		c.Request.Context(), taskID,
+	user := currentUser(c)
+	if user == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	// 2. 查询数据库（只能读取自己的任务）
+	t, err := h.store.GetTaskForUser(
+		c.Request.Context(), user.ID, taskID,
 	)
 
 	if errors.Is(err, store.ErrNotFound) {
@@ -373,7 +464,15 @@ func (h *Handler) getTaskExecution(c *gin.Context) {
 		return
 	}
 
-	view, err := h.store.GetTaskExecution(c.Request.Context(), taskID)
+	user := currentUser(c)
+	if user == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	view, err := h.store.GetTaskExecution(
+		c.Request.Context(), user.ID, taskID,
+	)
 	if errors.Is(err, store.ErrNotFound) {
 		c.String(http.StatusNotFound, "Task not found")
 		return
@@ -395,14 +494,17 @@ func (h *Handler) getTaskReport(c *gin.Context) {
 		return
 	}
 
-	if h.reportsDir == "" {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error": "report storage is not configured on this API instance",
-		})
+	user := currentUser(c)
+	if user == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return
 	}
 
-	t, err := h.store.GetTask(c.Request.Context(), taskID)
+	// Ownership is checked before storage configuration so another user's
+	// task is always 404, never a 503 that would confirm the task exists.
+	t, err := h.store.GetTaskForUser(
+		c.Request.Context(), user.ID, taskID,
+	)
 	if errors.Is(err, store.ErrNotFound) {
 		c.String(http.StatusNotFound, "Task not found")
 		return
@@ -411,6 +513,14 @@ func (h *Handler) getTaskReport(c *gin.Context) {
 		c.String(http.StatusInternalServerError, "Database error")
 		return
 	}
+
+	if h.reportsDir == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "report storage is not configured on this API instance",
+		})
+		return
+	}
+
 	if t.Result == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "task has no report yet"})
 		return
@@ -471,7 +581,13 @@ func (h *Handler) getTaskReport(c *gin.Context) {
 }
 
 func (h *Handler) getSystemSummary(c *gin.Context) {
-	summary, err := h.store.DashboardSummary(c.Request.Context())
+	user := currentUser(c)
+	if user == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return
+	}
+
+	summary, err := h.store.DashboardSummary(c.Request.Context(), user.ID)
 	if err != nil {
 		log.Printf("Dashboard summary failed: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "database error"})
