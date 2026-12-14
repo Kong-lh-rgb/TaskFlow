@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,13 +61,10 @@ func TestDashboardExecutionReportAndSummary(t *testing.T) {
 		)
 	})
 
-	srv := httptest.NewServer(
-		httpapi.New(
-			env.store,
-			httpapi.WithReportsDir(reportsDir),
-		).Routes(),
+	srv := newTestServer(
+		t, env,
+		httpapi.WithReportsDir(reportsDir),
 	)
-	t.Cleanup(srv.Close)
 
 	executionURL := fmt.Sprintf("%s/tasks/%d/execution", srv.URL, taskID)
 	status, _, raw := doHTTPRequest(t, http.MethodGet, executionURL, "", "")

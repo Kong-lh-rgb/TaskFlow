@@ -13,6 +13,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
+	"taskflow/internal/auth"
 	"taskflow/internal/config"
 	"taskflow/internal/httpapi"
 	"taskflow/internal/lifecycle"
@@ -58,6 +61,11 @@ type app struct {
 	outboxCtx    context.Context
 	cancelOutbox context.CancelFunc
 	outboxWG     sync.WaitGroup
+
+	// Redis sessions/rate limiting（api / all）
+	redisClient *redis.Client
+	redisCancel context.CancelFunc
+	redisWG     sync.WaitGroup
 }
 
 func main() {
@@ -118,10 +126,52 @@ func main() {
 		remoteResearch = executor
 	}
 
-	// 3. 按角色装配并启动组件
-	a := newApp(r, cfg, st, instanceID, remoteResearch)
+	// 3. V3 auth runtime (HTTP roles only). Redis is not authoritative for
+	// tasks; an outage degrades sessions/limits, not execution.
+	var authCfg httpapi.AuthConfig
+	var redisClient *redis.Client
+	if r.startsHTTP() {
+		redisClient = auth.NewRedisClient(auth.RedisOptions{
+			Addr:         cfg.RedisAddr,
+			Password:     cfg.RedisPassword,
+			DB:           cfg.RedisDB,
+			PoolSize:     cfg.RedisPoolSize,
+			DialTimeout:  cfg.RedisDialTimeout,
+			ReadTimeout:  cfg.RedisReadTimeout,
+			WriteTimeout: cfg.RedisWriteTimeout,
+		})
+
+		authCfg = httpapi.AuthConfig{
+			Service:                        auth.NewService(st, auth.NewRedisSessions(redisClient, cfg.SessionTTL), cfg.SessionTTL),
+			Limiter:                        auth.NewRedisLimiter(redisClient),
+			CookieName:                     cfg.SessionCookieName,
+			CookieSecure:                   cfg.CookieSecure,
+			SessionTTL:                     cfg.SessionTTL,
+			AllowedOrigins:                 cfg.AllowedOrigins,
+			TaskRateLimitPerMinute:         cfg.TaskRateLimitPerMinute,
+			DeepResearchRateLimitPerMinute: cfg.DeepResearchRateLimitPerMinute,
+			AuthIPRateLimitPerMinute:       cfg.AuthIPRateLimitPerMinute,
+			AuthEmailRateLimitPerMinute:    cfg.AuthEmailRateLimitPerMinute,
+		}
+
+		if err := auth.Ping(
+			context.Background(), redisClient, 2*time.Second,
+		); err != nil {
+			log.Printf("Redis unavailable at startup: %v", err)
+		} else {
+			log.Printf(
+				"Redis connected: role=%s instance=%s addr=%s",
+				r, instanceID, cfg.RedisAddr,
+			)
+		}
+	}
+
+	// 4. 按角色装配并启动组件
+	a := newApp(r, cfg, st, instanceID, remoteResearch, authCfg)
+	a.redisClient = redisClient
 	a.logReady()
 	a.startMetrics()
+	a.startRedisHealth()
 
 	// 3. 捕获退出信号
 	sigCtx, stopSignal := signal.NotifyContext(
@@ -166,6 +216,7 @@ func newApp(
 	st *store.Store,
 	instanceID string,
 	remoteResearch task.ResearchExecutor,
+	authCfg httpapi.AuthConfig,
 ) *app {
 	m := metrics.New()
 
@@ -183,6 +234,7 @@ func newApp(
 			httpapi.WithMetrics(m),
 			httpapi.WithReportsDir(cfg.ReportDir),
 			httpapi.WithPrometheusURL(cfg.PrometheusURL),
+			httpapi.WithAuth(authCfg),
 		)
 
 		a.server = &http.Server{
@@ -343,6 +395,62 @@ func (a *app) startMetrics() {
 	}()
 }
 
+// startRedisHealth keeps taskflow_redis_up fresh and logs state changes.
+func (a *app) startRedisHealth() {
+	if a.redisClient == nil || a.metrics == nil {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.redisCancel = cancel
+	a.redisWG.Add(1)
+
+	go func() {
+		defer a.redisWG.Done()
+
+		lastUp := false
+		checked := false
+		check := func() {
+			err := auth.Ping(ctx, a.redisClient, 2*time.Second)
+			up := err == nil
+			a.metrics.RedisUp(up)
+
+			if up {
+				if !checked || !lastUp {
+					log.Printf(
+						"Redis health check: up (role=%s instance=%s)",
+						a.role, a.instanceID,
+					)
+				}
+			} else {
+				a.metrics.RedisError()
+				if !checked || lastUp {
+					log.Printf(
+						"Redis health check: down (role=%s instance=%s): %v",
+						a.role, a.instanceID, err,
+					)
+				}
+			}
+			lastUp = up
+			checked = true
+		}
+
+		check()
+
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				check()
+			}
+		}
+	}()
+}
+
 // shutdown 按依赖倒序停止组件。
 // 返回时所有使用数据库的 goroutine 都已退出，
 // 调用方随后才执行 db.Close()。
@@ -393,7 +501,22 @@ func (a *app) shutdown() {
 		)
 	}
 
-	// 5. 最后停止 Metrics Server
+	// 5. 停止 Redis 健康检查并关闭连接池
+	if a.redisCancel != nil {
+		a.redisCancel()
+		a.redisWG.Wait()
+	}
+	if a.redisClient != nil {
+		if err := a.redisClient.Close(); err != nil {
+			log.Printf("Redis close error: %v", err)
+		}
+		log.Printf(
+			"Redis client stopped: role=%s instance=%s",
+			a.role, a.instanceID,
+		)
+	}
+
+	// 6. 最后停止 Metrics Server
 	if a.metricsServer != nil {
 		ctx, cancel := context.WithTimeout(
 			context.Background(), 3*time.Second,

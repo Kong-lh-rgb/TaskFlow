@@ -42,6 +42,31 @@ services:
     networks:
       - taskflow
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Sessions and rate-limit counters are intentionally ephemeral:
+    # MySQL/RabbitMQ remain the authority for task state.
+    command:
+      - redis-server
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    # Host development only; Compose services use redis:6379.
+    ports:
+      - "127.0.0.1:6381:6379"
+    networks:
+      - taskflow
+
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     restart: unless-stopped
@@ -68,6 +93,15 @@ services:
       TASKFLOW_AMQP_URL: "amqp://${RABBITMQ_DEFAULT_USER:-taskflow}:${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}@rabbitmq:5672/"
       TASKFLOW_REPORT_DIR: "/reports"
       TASKFLOW_PROMETHEUS_URL: "http://prometheus:9090"
+      TASKFLOW_REDIS_ADDR: "redis:6379"
+      TASKFLOW_SESSION_TTL: "${TASKFLOW_SESSION_TTL:-168h}"
+      # Local Compose is plain HTTP; production must set this to true.
+      TASKFLOW_COOKIE_SECURE: "${TASKFLOW_COOKIE_SECURE:-false}"
+      TASKFLOW_ALLOWED_ORIGINS: "${TASKFLOW_ALLOWED_ORIGINS:-http://127.0.0.1:5173,http://localhost:5173}"
+      TASKFLOW_RATE_LIMIT_TASKS_PER_MINUTE: "${TASKFLOW_RATE_LIMIT_TASKS_PER_MINUTE:-30}"
+      TASKFLOW_RATE_LIMIT_DEEP_RESEARCH_PER_MINUTE: "${TASKFLOW_RATE_LIMIT_DEEP_RESEARCH_PER_MINUTE:-5}"
+      TASKFLOW_AUTH_IP_LIMIT_PER_MINUTE: "${TASKFLOW_AUTH_IP_LIMIT_PER_MINUTE:-20}"
+      TASKFLOW_AUTH_EMAIL_LIMIT_PER_MINUTE: "${TASKFLOW_AUTH_EMAIL_LIMIT_PER_MINUTE:-10}"
     volumes:
       - deep-research-reports:/reports:ro
     ports:
@@ -76,6 +110,8 @@ services:
       mysql:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   worker:

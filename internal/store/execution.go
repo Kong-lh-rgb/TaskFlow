@@ -22,6 +22,7 @@ type TaskExecutionView struct {
 
 func (s *Store) GetTaskExecution(
 	ctx context.Context,
+	userID int64,
 	taskID int64,
 ) (*TaskExecutionView, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -43,8 +44,8 @@ func (s *Store) GetTaskExecution(
 			r.error, r.created_at, r.updated_at
 		FROM tasks t
 		LEFT JOIN remote_executions r ON r.task_id = t.id
-		WHERE t.id = ?
-	`, taskID).Scan(
+		WHERE t.id = ? AND t.user_id = ?
+	`, taskID, userID).Scan(
 		&view.TaskID, &view.Name, &view.Status, &view.Attempt,
 		&view.MaxAttempts, &leaseOwner, &view.CreatedAt,
 		&executionID, &nodeID, &queryHash, &reportType,

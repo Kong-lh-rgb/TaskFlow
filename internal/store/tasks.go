@@ -272,6 +272,7 @@ func (s *Store) ScheduleRetry(
 // CreateTaskIdempotent。
 func (s *Store) CreateTask(
 	ctx context.Context,
+	userID int64,
 	name string,
 	description string,
 ) (task.Task, error) {
@@ -283,7 +284,7 @@ func (s *Store) CreateTask(
 	defer tx.Rollback()
 
 	taskID, err := insertTaskAndOutbox(
-		ctx, tx, name, description,
+		ctx, tx, userID, name, description,
 	)
 	if err != nil {
 		return task.Task{}, err
@@ -295,21 +296,24 @@ func (s *Store) CreateTask(
 
 	return task.Task{
 		ID:          taskID,
+		UserID:      userID,
 		Name:        name,
 		Description: description,
 		Status:      "pending",
 	}, nil
 }
 
-// ListTasks 返回最近的任务列表。
+// ListTasks 返回指定用户最近的任务列表。
 func (s *Store) ListTasks(
 	ctx context.Context,
+	userID int64,
 	limit int,
 ) ([]task.Task, error) {
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT
 			id,
+			user_id,
 			name,
 			description,
 			status,
@@ -319,9 +323,10 @@ func (s *Store) ListTasks(
 			created_at,
 			lease_owner
 		FROM tasks
+		WHERE user_id = ?
 		ORDER BY id DESC
 		LIMIT ?
-	`, limit)
+	`, userID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -336,6 +341,7 @@ func (s *Store) ListTasks(
 
 		err := rows.Scan(
 			&t.ID,
+			&t.UserID,
 			&t.Name,
 			&t.Description,
 			&t.Status,
@@ -367,18 +373,16 @@ func (s *Store) ListTasks(
 }
 
 // GetTask 按 ID 查询任务，不存在时返回 ErrNotFound。
+// 这是内部/Worker 视图，不做用户过滤；HTTP 入口必须使用 GetTaskForUser。
 func (s *Store) GetTask(
 	ctx context.Context,
 	taskID int64,
 ) (*task.Task, error) {
 
-	var t task.Task
-	var result sql.NullString
-	var leaseOwner sql.NullString
-
-	err := s.db.QueryRowContext(ctx, `
+	t, err := s.scanTask(s.db.QueryRowContext(ctx, `
 		SELECT
 			id,
+			user_id,
 			name,
 			description,
 			status,
@@ -389,8 +393,61 @@ func (s *Store) GetTask(
 			lease_owner
 		FROM tasks
 		WHERE id = ?
-	`, taskID).Scan(
+	`, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return t, nil
+}
+
+// GetTaskForUser returns a task only when it belongs to userID.
+// Another user's task is indistinguishable from a missing task.
+func (s *Store) GetTaskForUser(
+	ctx context.Context,
+	userID int64,
+	taskID int64,
+) (*task.Task, error) {
+	t, err := s.scanTask(s.db.QueryRowContext(ctx, `
+		SELECT
+			id,
+			user_id,
+			name,
+			description,
+			status,
+			attempt,
+			max_attempts,
+			result,
+			created_at,
+			lease_owner
+		FROM tasks
+		WHERE id = ? AND user_id = ?
+	`, taskID, userID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return t, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func (s *Store) scanTask(row rowScanner) (*task.Task, error) {
+	var t task.Task
+	var result sql.NullString
+	var leaseOwner sql.NullString
+
+	err := row.Scan(
 		&t.ID,
+		&t.UserID,
 		&t.Name,
 		&t.Description,
 		&t.Status,
@@ -400,10 +457,6 @@ func (s *Store) GetTask(
 		&t.CreatedAt,
 		&leaseOwner,
 	)
-
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
 	if err != nil {
 		return nil, err
 	}
