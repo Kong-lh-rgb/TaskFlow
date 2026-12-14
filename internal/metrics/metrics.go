@@ -49,6 +49,9 @@ type Metrics struct {
 	taskRetries    *prometheus.CounterVec
 	recovery       *prometheus.CounterVec
 	httpRequests   *prometheus.CounterVec
+	redisUp        prometheus.Gauge
+	redisErrors    prometheus.Counter
+	rateLimited    *prometheus.CounterVec
 }
 
 // New 创建独立的指标集合与 Registry。
@@ -103,6 +106,21 @@ func New() *Metrics {
 			},
 			[]string{"method", "route", "status"},
 		),
+		redisUp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "taskflow_api_redis_up",
+			Help: "1 when the API instance's last Redis health check succeeded.",
+		}),
+		redisErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "taskflow_api_redis_errors_total",
+			Help: "Redis command failures observed by the API instance.",
+		}),
+		rateLimited: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "taskflow_api_rate_limit_rejected_total",
+				Help: "Requests rejected by a fixed-window rate limit, by scope.",
+			},
+			[]string{"scope"},
+		),
 	}
 
 	reg.MustRegister(
@@ -112,6 +130,9 @@ func New() *Metrics {
 		m.taskRetries,
 		m.recovery,
 		m.httpRequests,
+		m.redisUp,
+		m.redisErrors,
+		m.rateLimited,
 	)
 
 	return m
@@ -199,4 +220,32 @@ func (m *Metrics) ObserveHTTPRequest(
 		return
 	}
 	m.httpRequests.WithLabelValues(method, route, status).Inc()
+}
+
+// RedisUp records the latest Redis health state.
+func (m *Metrics) RedisUp(up bool) {
+	if m == nil {
+		return
+	}
+	if up {
+		m.redisUp.Set(1)
+		return
+	}
+	m.redisUp.Set(0)
+}
+
+// RedisError counts a failed Redis operation.
+func (m *Metrics) RedisError() {
+	if m == nil {
+		return
+	}
+	m.redisErrors.Inc()
+}
+
+// RateLimitRejected counts a 429, by scope (task / deep-research / auth).
+func (m *Metrics) RateLimitRejected(scope string) {
+	if m == nil {
+		return
+	}
+	m.rateLimited.WithLabelValues(scope).Inc()
 }
